@@ -87,18 +87,31 @@ function jsonp(url) {
   mem.set(url, p); p.catch(() => mem.delete(url));
   return p;
 }
-const itunes = (path, params) => jsonp('https://itunes.apple.com/' + path + '?' + new URLSearchParams({ country: REGION.toLowerCase(), ...params }));
+const itunes = (path, params, cc = REGION) => jsonp('https://itunes.apple.com/' + path + '?' + new URLSearchParams({ country: cc.toLowerCase(), ...params }));
 const art = (u, n) => u ? u.replace(/\/\d+x\d+(bb)?\.(jpg|png|webp)$/i, `/${n}x${n}bb.jpg`) : '';
 const bookItem = r => ({ type: 'book', id: r.collectionId, title: r.collectionName, poster: art(r.artworkUrl100, 300), year: year(r.releaseDate), sub: r.artistName, date: pDate(r.releaseDate), raw: r });
+/* Search the UK and US stores; a US-only book is still shown. */
 async function searchBooks(term) {
-  const d = await itunes('search', { term, media: 'audiobook', entity: 'audiobook', limit: 50 });
-  return (d.results || []).filter(r => r.collectionId).map(bookItem);
+  const q = { term, media: 'audiobook', entity: 'audiobook', limit: 50 };
+  const [uk, us] = await Promise.all([itunes('search', q).catch(() => ({ results: [] })), itunes('search', q, 'US').catch(() => ({ results: [] }))]);
+  const seen = new Set();
+  const out = [];
+  for (const r of [...(uk.results || []), ...(us.results || []).map(r => ({ ...r, usOnly: true }))]) {
+    if (!r.collectionId || seen.has(r.collectionId)) continue;
+    seen.add(r.collectionId);
+    const it = bookItem(r);
+    if (r.usOnly) it.sub = (it.sub ? it.sub + ' · ' : '') + 'US only';
+    out.push(it);
+  }
+  return out;
 }
+/* Returns the UK listing (or US if not sold in the UK), with the other store's date attached. */
 async function getBook(id) {
-  const d = await itunes('lookup', { id });
-  const r = (d.results || [])[0];
+  const [uk, us] = await Promise.all([itunes('lookup', { id }).catch(() => ({ results: [] })), itunes('lookup', { id }, 'US').catch(() => ({ results: [] }))]);
+  const a = (uk.results || [])[0], b = (us.results || [])[0];
+  const r = a || b;
   if (!r) throw new Error('HTTP 404');
-  return r;
+  return { ...r, ukDate: a ? pDate(a.releaseDate) : null, usDate: b ? pDate(b.releaseDate) : null, usUrl: b?.collectionViewUrl };
 }
 async function authorBooks(id) {
   let d = await itunes('lookup', { id, entity: 'audiobook', limit: 200 }).catch(() => ({ results: [] }));
@@ -152,22 +165,39 @@ async function upcomingGames() {
 
 /* ---------- date logic ---------- */
 const RTYPE = { 1: 'Premiere', 2: 'Limited cinema release', 3: 'In cinemas', 4: 'Digital release', 5: 'DVD & Blu-ray', 6: 'On TV' };
-function filmDates(m) {
-  const gb = (m.release_dates?.results || []).find(r => r.iso_3166_1 === REGION);
-  const list = (gb?.release_dates || []).map(r => ({ type: r.type, d: pDate(r.release_date), note: r.note })).filter(r => r.d).sort((a, b) => a.d - b.d);
-  const cinema = list.find(r => r.type === 3) || list.find(r => r.type === 2);
-  const digital = list.find(r => r.type === 4);
-  return { list, cinema, digital, uk: !!gb, primary: pDate(m.release_date) };
+const CC = { GB: 'UK', US: 'US' };
+function tvCountry(tv) {
+  const c = tv.origin_country?.[0] || tv.networks?.[0]?.origin_country;
+  if (!c) return '';
+  if (CC[c]) return CC[c];
+  try { return new Intl.DisplayNames(['en-GB'], { type: 'region' }).of(c); } catch { return c; }
 }
-/* Best "next" date for a film: next upcoming UK date, else the main UK/primary date. */
-function filmNext(m) {
-  const f = filmDates(m);
+function filmDates(m, cc = REGION) {
+  const r = (m.release_dates?.results || []).find(x => x.iso_3166_1 === cc);
+  const list = (r?.release_dates || []).map(x => ({ type: x.type, d: pDate(x.release_date), note: x.note })).filter(x => x.d).sort((a, b) => a.d - b.d);
+  const cinema = list.find(x => x.type === 3) || list.find(x => x.type === 2);
+  const digital = list.find(x => x.type === 4);
+  return { list, cinema, digital, has: !!r && list.length > 0, primary: pDate(m.release_date) };
+}
+/* Next date in one country: next upcoming release, else the main past one. */
+function regionNext(m, cc) {
+  const f = filmDates(m, cc);
+  if (!f.has) return null;
   const t = today();
   const up = f.list.filter(r => r.d >= t && r.type !== 1);
-  if (up.length) return { d: up[0].d, label: RTYPE[up[0].type] || 'Release', future: true };
-  if (!f.uk && f.primary && f.primary >= t) return { d: f.primary, label: 'Release (worldwide date)', future: true };
-  const main = f.cinema || f.digital || (f.primary ? { d: f.primary, type: 0 } : null);
-  return main ? { d: main.d, label: main.type ? RTYPE[main.type] : 'Released', future: false } : null;
+  if (up.length) return { d: up[0].d, label: RTYPE[up[0].type] || 'Release', future: true, cc };
+  const main = f.cinema || f.digital || f.list.find(r => r.type !== 1) || f.list[0];
+  return { d: main.d, label: RTYPE[main.type] || 'Released', future: false, cc };
+}
+/* Best single date for lists: UK first, then US, then TMDB's main date. */
+function filmNext(m) {
+  const uk = regionNext(m, 'GB'), us = regionNext(m, 'US');
+  const t = today();
+  let n = uk || us;
+  if (!n && m.release_date) { const d = pDate(m.release_date); n = { d, label: d >= t ? 'Release' : 'Released', future: d >= t, cc: '' }; }
+  if (!n) return null;
+  n.uk = uk; n.us = us;
+  return n;
 }
 function seasonGap(tv) {
   const prem = (tv.seasons || []).filter(s => s.season_number > 0 && s.air_date).map(s => pDate(s.air_date)).sort((a, b) => a - b);
@@ -221,11 +251,16 @@ async function favInfo(f) {
   if (f.type === 'movie') {
     const m = await getMovie(f.id);
     const n = filmNext(m);
-    v = { d: n?.future ? n.d : null, line: n ? n.label : 'No date yet', out: n && !n.future, title: m.title, poster: m.poster_path };
+    let line = n ? n.label + (n.cc ? ' (' + CC[n.cc] + ')' : '') : 'No date yet';
+    if (n && n.uk && n.us && n.us.future && +n.us.d !== +n.uk.d) line += ' · US ' + fmt(n.us.d, { day: 'numeric', month: 'short', year: 'numeric' });
+    else if (n && !n.uk && n.us) line += ' · no UK date yet';
+    v = { d: n?.future ? n.d : null, line, out: n && !n.future, title: m.title, poster: m.poster_path };
   } else if (f.type === 'book') {
     const r = await getBook(f.id);
-    const d = pDate(r.releaseDate), fut = d && d >= today();
-    v = { d: fut ? d : null, line: fut ? 'Audiobook out · ' + r.artistName : 'Audiobook · ' + r.artistName, out: !fut, title: r.collectionName, poster: art(r.artworkUrl100, 300) };
+    const d = r.ukDate || r.usDate, fut = d && d >= today();
+    let line = (fut ? 'Audiobook out' : 'Audiobook') + (r.ukDate ? '' : ' (US)') + ' · ' + r.artistName;
+    if (r.ukDate && r.usDate && +r.ukDate !== +r.usDate && r.usDate >= today()) line += ' · US ' + fmt(r.usDate, { day: 'numeric', month: 'short', year: 'numeric' });
+    v = { d: fut ? d : null, line, out: !fut, title: r.collectionName, poster: art(r.artworkUrl100, 300) };
   } else if (f.type === 'author') {
     const a = await authorBooks(f.id);
     const t = today();
@@ -451,17 +486,19 @@ async function vMovie(id) {
   view.innerHTML = spinner;
   let m; try { m = await getMovie(id); } catch (e) { return showErr(e); }
   setTitle(m.title, null, true);
-  const f = filmDates(m), n = filmNext(m);
+  const n = filmNext(m);
   const item = { type: 'movie', id: m.id, title: m.title, poster: m.poster_path, year: year(m.release_date) };
   const runtime = m.runtime ? Math.floor(m.runtime / 60) + 'h ' + (m.runtime % 60) + 'm' : '';
+  const box = x => `<div><div class="lab">${CC[x.cc]} · ${esc(x.future ? x.label : 'Released')}</div><div class="big">${esc(fmt(x.d))}</div><div class="sm">${esc(x.future ? rel(x.d) : (x.label !== 'Released' ? x.label : ''))}</div></div>`;
   let key;
-  if (n) {
-    key = `<div class="key${n.future ? '' : ' grey'}"><div class="lab">${n.future ? esc(n.label) + ' (UK)' : 'Released'}</div><div class="big">${esc(fmt(n.d))}</div><div class="sm">${esc(n.future ? rel(n.d) : (n.label || ''))}</div></div>`;
-  } else key = `<div class="key grey"><div class="lab">Release date</div><div class="big">Not announced yet</div></div>`;
-  const others = f.list.filter(r => r.type !== 1);
-  const dateList = others.length ? `<h2>UK release dates</h2><div class="facts">${others.map(r => `<div><span>${esc(RTYPE[r.type] || 'Release')}</span><b>${esc(fmt(r.d))}</b></div>`).join('')}</div>` : '';
+  if (n && n.uk && n.us && +n.uk.d === +n.us.d && n.uk.label === n.us.label) key = `<div class="key${n.future ? '' : ' grey'}"><div class="lab">${esc(n.future ? n.label : 'Released')} · UK and US</div><div class="big">${esc(fmt(n.d))}</div><div class="sm">${esc(n.future ? rel(n.d) : '')}</div></div>`;
+  else if (n && (n.uk || n.us)) key = `<div class="key${n.future || n.us?.future ? '' : ' grey'}"><div class="two">${[n.uk, n.us].filter(Boolean).map(box).join('')}</div>${!n.uk ? '<div class="sm" style="margin-top:8px">No UK date announced yet.</div>' : ''}${!n.us ? '<div class="sm" style="margin-top:8px">No US date listed.</div>' : ''}</div>`;
+  else if (n) key = `<div class="key${n.future ? '' : ' grey'}"><div class="lab">${n.future ? 'Release date (worldwide)' : 'Released'}</div><div class="big">${esc(fmt(n.d))}</div><div class="sm">${esc(n.future ? rel(n.d) : '')}</div></div>`;
+  else key = `<div class="key grey"><div class="lab">Release date</div><div class="big">Not announced yet</div></div>`;
+  const listFor = cc => { const l = filmDates(m, cc).list.filter(r => r.type !== 1); return l.length ? `<h2>${CC[cc]} release dates</h2><div class="facts">${l.map(r => `<div><span>${esc(RTYPE[r.type] || 'Release')}</span><b>${esc(fmt(r.d))}</b></div>`).join('')}</div>` : ''; };
+  const dateList = listFor('GB') + listFor('US');
   view.innerHTML = headHtml({ title: m.title, backdrop: m.backdrop_path, poster: m.poster_path, meta: ['Film', year(m.release_date), runtime, (m.genres || []).slice(0, 2).map(g => g.name).join(', '), m.vote_average ? '★ ' + m.vote_average.toFixed(1) : ''] }) +
-    `<div class="acts">${favBtn(item)}${n?.future ? calBtn(m.title + ' – ' + n.label, n.d, 'UK ' + n.label.toLowerCase()) : ''}</div>` + key + overview(m.overview) + dateList +
+    `<div class="acts">${favBtn(item)}${n?.future ? calBtn(m.title + ' – ' + n.label, n.d, (n.cc ? CC[n.cc] + ' ' : '') + n.label.toLowerCase()) : ''}</div>` + key + overview(m.overview) + dateList +
     providers(m['watch/providers'], m.title) + trailer(m.videos) +
     castRow(m.credits?.cast, c => c.character || '') + `<p class="note">Data from TMDB.</p>`;
   wireDetail();
@@ -477,7 +514,7 @@ async function vTv(id) {
   const item = { type: 'tv', id: tv.id, title: tv.name, poster: tv.poster_path, year: year(tv.first_air_date) };
   let key, extraBtn = '';
   if (s.kind === 'next') {
-    key = `<div class="key"><div class="lab">${esc(s.label)}</div><div class="big">${esc(fmt(s.d))}</div><div class="sm"><b>${esc(rel(s.d))}</b>${rel(s.d) ? ' · ' : ''}${esc(s.line)}</div>${tv.networks?.[0] ? `<div class="sm">On ${esc(tv.networks[0].name)}</div>` : ''}</div>`;
+    key = `<div class="key"><div class="lab">${esc(s.label)}</div><div class="big">${esc(fmt(s.d))}</div><div class="sm"><b>${esc(rel(s.d))}</b>${rel(s.d) ? ' · ' : ''}${esc(s.line)}</div>${tv.networks?.[0] ? `<div class="sm">On ${esc(tv.networks[0].name)}${tvCountry(tv) ? ' · ' + esc(tvCountry(tv)) + ' air date' : ''}</div>` : ''}</div>`;
     extraBtn = calBtn(tv.name + ' ' + s.line.split(' · ')[0], s.d, s.label);
   } else {
     let est = '';
@@ -491,7 +528,7 @@ async function vTv(id) {
   }
   const last = tv.last_episode_to_air;
   const facts = [['Seasons', tv.number_of_seasons], ['Episodes', tv.number_of_episodes], ['Channel', tv.networks?.map(n => n.name).join(', ')],
-    ['Last aired', last ? `S${last.season_number} E${last.episode_number} · ${fmt(pDate(last.air_date), { day: 'numeric', month: 'short', year: 'numeric' })}` : ''], ['Status', tv.status === 'Canceled' ? 'Cancelled' : tv.status]].filter(x => x[1]);
+    ['Country', tvCountry(tv)], ['Last aired', last ? `S${last.season_number} E${last.episode_number} · ${fmt(pDate(last.air_date), { day: 'numeric', month: 'short', year: 'numeric' })}` : ''], ['Status', tv.status === 'Canceled' ? 'Cancelled' : tv.status]].filter(x => x[1]);
   const seasons = (tv.seasons || []).filter(x => x.season_number > 0 && (x.episode_count > 0 || x.air_date));
   const w = watched(tv.id);
   const total = seasons.reduce((a, x) => a + (x.episode_count || 0), 0);
@@ -564,20 +601,23 @@ async function vBook(id) {
   let r; try { r = await getBook(id); } catch (e) { return showErr(e); }
   setTitle(r.collectionName, null, true);
   store.set('an.' + r.artistId, r.artistName);
-  const d = pDate(r.releaseDate), fut = d && d > today();
+  const d = r.ukDate || r.usDate, fut = d && d > today();
   const item = { type: 'book', id: r.collectionId, title: r.collectionName, poster: art(r.artworkUrl100, 300), year: year(r.releaseDate) };
   const author = r.artistId ? { type: 'author', id: r.artistId, title: r.artistName, poster: art(r.artworkUrl100, 300), year: 'Audiobooks' } : null;
-  const key = d ? `<div class="key${fut ? '' : ' grey'}"><div class="lab">${fut ? 'Audiobook out (UK)' : 'Released'}</div><div class="big">${esc(fmt(d))}</div>${fut ? `<div class="sm"><b>${esc(rel(d))}</b> · available to pre-order</div>` : ''}</div>`
-    : `<div class="key grey"><div class="lab">Release date</div><div class="big">Not listed</div></div>`;
+  const bx = (cc, x) => { const f = x > today(); return `<div><div class="lab">${cc} · ${f ? 'Audiobook out' : 'Released'}</div><div class="big">${esc(fmt(x))}</div><div class="sm">${esc(f ? rel(x) : '')}</div></div>`; };
+  let key;
+  if (r.ukDate && r.usDate && +r.ukDate !== +r.usDate) key = `<div class="key${fut || r.usDate > today() ? '' : ' grey'}"><div class="two">${bx('UK', r.ukDate)}${bx('US', r.usDate)}</div></div>`;
+  else if (d) key = `<div class="key${fut ? '' : ' grey'}"><div class="lab">${fut ? 'Audiobook out' : 'Released'} · ${r.ukDate && r.usDate ? 'UK and US' : r.ukDate ? 'UK (not listed in US store)' : 'US only, not in UK store yet'}</div><div class="big">${esc(fmt(d))}</div>${fut ? `<div class="sm"><b>${esc(rel(d))}</b> · available to pre-order</div>` : ''}</div>`;
+  else key = `<div class="key grey"><div class="lab">Release date</div><div class="big">Not listed</div></div>`;
   const audible = 'https://www.audible.co.uk/search?keywords=' + encodeURIComponent(r.collectionName + ' ' + r.artistName);
   view.innerHTML = `<div class="hero" style="background-image:url('${esc(art(r.artworkUrl100, 600))}');filter:blur(0)"></div>
     <div class="head"><img alt="" src="${esc(art(r.artworkUrl100, 300))}" style="height:104px"><div><h1>${esc(r.collectionName)}</h1><div class="s">${r.artistId ? `<a href="#/author/${r.artistId}" style="color:var(--acc);font-weight:700">${esc(r.artistName)}</a>` : esc(r.artistName)}</div><div class="s">${['Audiobook', r.primaryGenreName, year(r.releaseDate)].filter(Boolean).map(esc).join(' · ')}</div></div></div>
     <div class="acts">${favBtn(item)}${fut ? calBtn(r.collectionName + ' audiobook', d, 'Audiobook by ' + r.artistName) : ''}</div>${key}
     ${author ? `<div class="acts">${favBtn(author, 'Following ' + r.artistName, 'Follow ' + r.artistName)}</div><p class="note">Following an author shows their new and upcoming audiobooks in Upcoming.</p>` : ''}
     ${r.description ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(plain(r.description))}</p>${plain(r.description).length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
-    <h2>Listen</h2><div class="acts" style="padding-top:0">${r.collectionViewUrl ? `<a class="btn" href="${esc(r.collectionViewUrl)}" target="_blank" rel="noopener">Apple Books</a>` : ''}<a class="btn" href="${esc(audible)}" target="_blank" rel="noopener">Find on Audible UK</a></div>
+    <h2>Listen</h2><div class="acts" style="padding-top:0">${r.collectionViewUrl ? `<a class="btn" href="${esc(r.collectionViewUrl)}" target="_blank" rel="noopener">Apple Books</a>` : ''}<a class="btn" href="${esc(audible)}" target="_blank" rel="noopener">Audible UK</a><a class="btn" href="${esc(audible.replace('audible.co.uk', 'audible.com'))}" target="_blank" rel="noopener">Audible US</a></div>
     ${r.artistId ? `<div class="pad" style="margin-top:16px"><a class="btn" href="#/author/${r.artistId}">More audiobooks by ${esc(r.artistName)}</a></div>` : ''}
-    <p class="note">Audiobook data from Apple Books (UK store). Dates can differ slightly on Audible.</p>`;
+    <p class="note">Audiobook data from Apple Books (UK and US stores). Dates can differ slightly on Audible.</p>`;
   wireDetail();
 }
 

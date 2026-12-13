@@ -1,6 +1,6 @@
 // Network-first cache of the app's own files so it opens offline; TMDB data is never cached here.
-const C = 'nextup-v5';
-const SHELL = ['./', 'index.html', 'app.css?v=5', 'app.js?v=5', 'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png'];
+const C = 'nextup-v6';
+const SHELL = ['./', 'index.html', 'app.css?v=6', 'app.js?v=6', 'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(C).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== C).map(x => caches.delete(x)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', e => {

@@ -307,7 +307,7 @@ function calSheet(btn) {
   const el = document.createElement('div');
   el.id = 'calsheet'; el.className = 'card';
   el.innerHTML = `<p><b>Add a reminder for ${esc(fmt(d))}</b></p><p class="small">The event is all day, with an alert at 9am.</p>
-    <div class="acts" style="padding:0"><button class="btn pri" id="calios">iPhone Calendar</button><a class="btn" target="_blank" rel="noopener" href="${esc(googleCal(c.title, d, c.desc))}">Google Calendar</a></div>
+    <div class="acts" style="padding:0"><a class="btn pri" target="_blank" rel="noopener" href="${esc(googleCal(c.title, d, c.desc))}">Google Calendar</a><button class="btn" id="calios">iPhone Calendar</button></div>
     <p class="small" style="margin-top:12px">If iPhone shows “Save to Files” instead: save it, open the Files app, tap the file, then tap “Add to Calendar”.</p>`;
   btn.closest('.acts').after(el);
   el.querySelector('#calios').addEventListener('click', () => {

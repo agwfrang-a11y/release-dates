@@ -163,6 +163,128 @@ async function upcomingGames() {
   return (d.results || []).map(gameItem).sort((a, b) => (a.date || 9e15) - (b.date || 9e15));
 }
 
+/* ---------- Series: Audible catalogue (books), TMDB collections (films), RAWG game series ---------- */
+const norm = s => String(s || '').toLowerCase().replace(/\(.*?\)|\[.*?\]/g, ' ').replace(/&/g, ' and ').replace(/[’']/g, '').replace(/^(the|a|an) /, '').replace(/[^a-z0-9]+/g, ' ').replace(/^(the|a|an) /, '').trim();
+const mainTitle = s => String(s || '').replace(/\s*[\(\[].*?[\)\]]/g, '').split(/:| - /)[0].trim();
+const sameTitle = (a, b) => { const x = norm(mainTitle(a)), y = norm(mainTitle(b)); return !!x && x === y; };
+const sameAuthor = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && (x.includes(y) || y.includes(x) || x.split(' ').pop() === y.split(' ').pop()); };
+/* Book series come from Wikidata (free, works from a phone browser). */
+function wikidata(query) {
+  const url = 'https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(query);
+  if (mem.has(url)) return mem.get(url);
+  const p = fetch(url, { headers: { accept: 'application/sparql-results+json' } }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  mem.set(url, p); p.catch(() => mem.delete(url));
+  return p;
+}
+async function bookSeries(title, author, artistId) {
+  const t = mainTitle(title).replace(/["\\]/g, '');
+  if (!t) return null;
+  const d = await wikidata(`SELECT ?b ?bLabel ?authorLabel ?series ?seriesLabel ?book ?bookLabel ?ord ?date WHERE {
+    SERVICE wikibase:mwapi { bd:serviceParam wikibase:endpoint "www.wikidata.org"; wikibase:api "EntitySearch"; mwapi:search "${t}"; mwapi:language "en". ?b wikibase:apiOutputItem mwapi:item. }
+    ?b wdt:P50 ?author; wdt:P179 ?series.
+    ?book wdt:P179 ?series.
+    OPTIONAL { ?book p:P179 ?st. ?st ps:P179 ?series; pq:P1545 ?ord. }
+    OPTIONAL { ?book wdt:P577 ?date. }
+    SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  } LIMIT 400`);
+  const rows = (d.results?.bindings || []).filter(r => sameTitle(r.bLabel?.value, title) && (!author || sameAuthor(r.authorLabel?.value, author)));
+  if (!rows.length) return null;
+  const isNum = o => /^\d+(\.\d+)?$/.test(o);
+  // A book can sit in more than one series (e.g. a trilogy inside a saga): use the longest.
+  const bySeries = new Map();
+  for (const r of rows) {
+    const k = r.series.value;
+    if (!bySeries.has(k)) bySeries.set(k, { name: r.seriesLabel.value, items: new Map() });
+    const it = bySeries.get(k).items;
+    const id = r.book.value, ord = r.ord?.value || '', date = r.date?.value || '';
+    const cur = it.get(id);
+    if (!cur) it.set(id, { title: r.bookLabel.value, ord, date });
+    else { if (!cur.ord && ord) cur.ord = ord; if (date && (!cur.date || date < cur.date)) cur.date = date; }
+  }
+  const pick = [...bySeries.values()].map(sr => {
+    let items = [...sr.items.values()].filter(x => !/^Q\d+$/.test(x.title) && !(norm(x.title) === norm(sr.name) && !isNum(x.ord)));
+    const numbered = items.filter(x => isNum(x.ord));
+    // One entry per book number; anything without a number (novellas, extras) goes at the end by date.
+    const seen = new Map();
+    for (const x of numbered.sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1)) if (!seen.has(x.ord)) seen.set(x.ord, x);
+    const main = [...seen.values()].sort((a, b) => parseFloat(a.ord) - parseFloat(b.ord));
+    const extra = items.filter(x => !isNum(x.ord) && !main.some(m => norm(m.title) === norm(x.title))).sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1);
+    return { name: sr.name.replace(/ series$/i, ''), books: main.length >= 2 ? [...main, ...extra.map(x => ({ ...x, ord: '' }))] : items.sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1).map(x => ({ ...x, ord: '' })), n: main.length };
+  }).filter(x => x.books.length >= 2).sort((a, b) => b.n - a.n || b.books.length - a.books.length)[0];
+  if (!pick) return null;
+  // Match each book to its audiobook from the author's Apple Books list for covers, dates and links.
+  const ab = artistId ? await authorBooks(artistId).catch(() => ({ books: [] })) : { books: [] };
+  for (const b of pick.books) {
+    const m = ab.books.filter(x => sameTitle(x.collectionName, b.title) && !/box set|books \d|omnibus|collection/i.test(x.collectionName))
+      .sort((x, y) => (pDate(x.releaseDate) || 0) - (pDate(y.releaseDate) || 0))[0];
+    b.pub = b.date ? pDate(b.date) : null;
+    if (m) { b.id = m.collectionId; b.img = art(m.artworkUrl100, 200); b.adate = pDate(m.releaseDate); }
+  }
+  return pick;
+}
+function bookSeriesHtml(s, curTitle) {
+  const t = today();
+  const short = d => fmt(d, { day: 'numeric', month: 'short', year: 'numeric' });
+  const rows = s.books.map(b => {
+    const cur = sameTitle(b.title, curTitle);
+    let when;
+    if (b.adate && b.adate > t) when = `<div class="d when">Audiobook out ${esc(short(b.adate))} · ${esc(rel(b.adate))}</div>`;
+    else if (b.adate) when = `<div class="s">Audiobook ${esc(short(b.adate))}</div>`;
+    else if (b.pub && b.pub > t) when = `<div class="d when">Book out ${esc(short(b.pub))}</div><div class="s">No audiobook listed yet</div>`;
+    else if (b.pub) when = `<div class="s">Published ${esc(year(b.date))} · no audiobook found</div>`;
+    else when = '<div class="d nodate">Not out yet · no date announced</div>';
+    const go = cur ? '' : b.id ? ` data-go="#/book/${b.id}"` : ` data-find='${esc(JSON.stringify(b.title))}'`;
+    return `<div class="row ser${cur ? ' cur' : ''}"${go}>
+      ${b.img ? `<img class="po" loading="lazy" alt="" src="${esc(b.img)}">` : '<div class="po"></div>'}
+      <div class="tx"><div class="num">${b.ord ? 'Book ' + esc(b.ord) : 'Extra'}${cur ? ' · <b>This book</b>' : ''}</div><div class="t">${esc(b.title)}</div>${when}</div></div>`;
+  });
+  const n = s.books.length, show = 12;
+  const curIdx = Math.max(0, s.books.findIndex(b => sameTitle(b.title, curTitle)));
+  const start = n > show ? Math.max(0, Math.min(curIdx - 2, n - show)) : 0;
+  const hidden = n > show;
+  return `<h2>${esc(s.name)}${/saga|series|trilogy|cycle|chronicles|sequence|quartet|duology/i.test(s.name) ? '' : ' series'} <small>${n} books</small></h2><div id="serlist">${rows.map((r, i) => hidden && (i < start || i >= start + show) ? r.replace('class="row ser', 'hidden class="row ser') : r).join('')}</div>
+    ${hidden ? `<button class="more" id="serall">Show all ${n} books in order</button>` : ''}<p class="note">Series order from Wikidata; audiobook dates from Apple Books.</p>`;
+}
+function wireSeries() {
+  const b = document.getElementById('serall');
+  if (b) b.addEventListener('click', () => { document.querySelectorAll('#serlist [hidden]').forEach(x => x.hidden = false); b.remove(); });
+}
+/* Fill a placeholder once the slower series lookup comes back, if the person is still on that page. */
+function fillLater(promise, html, wire) {
+  const h = location.hash;
+  promise.then(v => {
+    const el = document.getElementById('series');
+    if (!el || location.hash !== h) return;
+    el.innerHTML = v ? html(v) : '';
+    if (v && wire) wire();
+  }).catch(() => { const el = document.getElementById('series'); if (el && location.hash === h) el.innerHTML = ''; });
+}
+const seriesSlot = '<div id="series"><h2>Series</h2><div class="spin sm" role="status" aria-label="Loading series"></div></div>';
+function filmSeriesHtml(c, curId) {
+  const parts = (c.parts || []).slice().sort((a, b) => (pDate(a.release_date) || 9e15) - (pDate(b.release_date) || 9e15));
+  const t = today();
+  return `<h2>${esc(c.name)} <small>${parts.length} films</small></h2><div class="scr">${parts.map((p, i) => {
+    const d = pDate(p.release_date);
+    const sub = (i + 1) + ' · ' + (d ? (d > t ? 'Out ' + fmt(d, { day: 'numeric', month: 'short', year: 'numeric' }) : year(p.release_date)) : 'Date TBA');
+    return p.id === curId ? posterCard({ type: 'movie', id: p.id, title: p.title, poster: p.poster_path, sub: sub + ' · This film' }).replace('class="pcard"', 'class="pcard cur"') : posterCard({ type: 'movie', id: p.id, title: p.title, poster: p.poster_path, sub });
+  }).join('')}</div>`;
+}
+async function gameSeries(g) {
+  const d = await rawg('/games/' + g.id + '/game-series', { page_size: 40 });
+  const list = [{ id: g.id, name: g.name, released: g.released, tba: g.tba, background_image: g.background_image }, ...(d.results || []).filter(x => x.id !== g.id)];
+  if (list.length < 2) return null;
+  return list.sort((a, b) => ((a.tba || !a.released) ? 9e15 : pDate(a.released)) - ((b.tba || !b.released) ? 9e15 : pDate(b.released)));
+}
+function gameSeriesHtml(list, curId) {
+  const t = today();
+  return `<h2>In the same series <small>${list.length} games</small></h2><div class="scr">${list.map(x => {
+    const d = x.tba ? null : pDate(x.released);
+    const sub = d ? (d > t ? 'Out ' + fmt(d, { day: 'numeric', month: 'short', year: 'numeric' }) : year(x.released)) : 'Date TBA';
+    const c = posterCard({ type: 'game', id: x.id, title: x.name, poster: rimg(x.background_image, 420), sub: x.id === curId ? sub + ' · This game' : sub });
+    return x.id === curId ? c.replace('class="pcard"', 'class="pcard cur wide"') : c.replace('class="pcard"', 'class="pcard wide"');
+  }).join('')}</div>`;
+}
+
 /* ---------- date logic ---------- */
 const RTYPE = { 1: 'Premiere', 2: 'Limited cinema release', 3: 'In cinemas', 4: 'Digital release', 5: 'DVD & Blu-ray', 6: 'On TV' };
 const CC = { GB: 'UK', US: 'US' };
@@ -519,9 +641,10 @@ async function vMovie(id) {
   const dateList = listFor('GB') + listFor('US');
   view.innerHTML = headHtml({ title: m.title, backdrop: m.backdrop_path, poster: m.poster_path, meta: ['Film', year(m.release_date), runtime, (m.genres || []).slice(0, 2).map(g => g.name).join(', '), m.vote_average ? '★ ' + m.vote_average.toFixed(1) : ''] }) +
     `<div class="acts">${favBtn(item)}${n?.future ? calBtn(m.title + ' – ' + n.label, n.d, (n.cc ? CC[n.cc] + ' ' : '') + n.label.toLowerCase()) : ''}</div>` + key + overview(m.overview) + dateList +
-    providers(m['watch/providers'], m.title) + trailer(m.videos) +
+    (m.belongs_to_collection ? seriesSlot : '') + providers(m['watch/providers'], m.title) + trailer(m.videos) +
     castRow(m.credits?.cast, c => c.character || '') + `<p class="note">Data from TMDB.</p>`;
   wireDetail();
+  if (m.belongs_to_collection) fillLater(tmdb('/collection/' + m.belongs_to_collection.id).then(c => (c.parts || []).length > 1 ? c : null), c => filmSeriesHtml(c, m.id));
 }
 
 async function vTv(id) {
@@ -635,10 +758,12 @@ async function vBook(id) {
     <div class="acts">${favBtn(item)}${fut ? calBtn(r.collectionName + ' audiobook', d, 'Audiobook by ' + r.artistName) : ''}</div>${key}
     ${author ? `<div class="acts">${favBtn(author, 'Following ' + r.artistName, 'Follow ' + r.artistName)}</div><p class="note">Following an author shows their new and upcoming audiobooks in Upcoming.</p>` : ''}
     ${r.description ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(plain(r.description))}</p>${plain(r.description).length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
+    ${seriesSlot}
     <h2>Listen</h2><div class="acts" style="padding-top:0">${r.collectionViewUrl ? `<a class="btn" href="${esc(r.collectionViewUrl)}" target="_blank" rel="noopener">Apple Books</a>` : ''}<a class="btn" href="${esc(audible)}" target="_blank" rel="noopener">Audible UK</a><a class="btn" href="${esc(audible.replace('audible.co.uk', 'audible.com'))}" target="_blank" rel="noopener">Audible US</a></div>
     ${r.artistId ? `<div class="pad" style="margin-top:16px"><a class="btn" href="#/author/${r.artistId}">More audiobooks by ${esc(r.artistName)}</a></div>` : ''}
     <p class="note">Audiobook data from Apple Books (UK and US stores). Dates can differ slightly on Audible.</p>`;
   wireDetail();
+  fillLater(bookSeries(r.collectionName, r.artistName, r.artistId), sr => bookSeriesHtml(sr, r.collectionName), wireSeries);
 }
 
 async function vAuthor(id) {
@@ -682,10 +807,12 @@ async function vGame(id) {
     <div class="acts">${favBtn(item)}${fut ? calBtn(g.name + ' out', d, 'Game release') : ''}</div>${key}
     ${g.description_raw ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(g.description_raw)}</p>${g.description_raw.length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
     <h2>Details</h2><div class="facts">${facts.map(([a, b]) => `<div><span>${a}</span><b>${esc(b)}</b></div>`).join('')}</div>
+    ${seriesSlot}
     ${shots.results?.length ? `<h2>Screenshots</h2><div class="scr shots">${shots.results.slice(0, 10).map(s => `<div><img loading="lazy" alt="" src="${esc(rimg(s.image, 640))}"></div>`).join('')}</div>` : ''}
     <h2>Watch and buy</h2><div class="acts" style="padding-top:0"><a class="btn" href="https://www.youtube.com/results?search_query=${encodeURIComponent(g.name + ' trailer')}" target="_blank" rel="noopener">Trailers on YouTube</a>${links.map(s => `<a class="btn" href="${esc(s.url)}" target="_blank" rel="noopener">${esc(storeName[s.store_id])}</a>`).join('')}</div>
     <p class="note">Game data from <a href="https://rawg.io/games/${esc(g.slug)}" target="_blank" rel="noopener" style="text-decoration:underline">RAWG</a>. Dates are worldwide release dates.</p>`;
   wireDetail();
+  fillLater(gameSeries(g), list => gameSeriesHtml(list, g.id));
 }
 
 function vSettings() {
@@ -707,7 +834,7 @@ function vSettings() {
     <form id="rf"><input id="rk" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your RAWG key here" value="${esc(getRawgKey())}" style="width:100%;font:inherit;font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--ink)">
     <div style="margin-top:12px"><button class="btn pri" type="submit">Save games key</button></div><div id="rm"></div></form></div>` : ''}
   ${has ? `<div class="card"><p><b>Your saved data</b></p><p class="small">Favourites, followed authors and watched episodes are kept on this phone only. ${favs().length} favourites saved.</p><button class="btn" id="cc">Refresh all dates now</button> <span id="ccm" class="small"></span></div>` : ''}
-  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Audiobook data from Apple Books. Game data from RAWG. Film and audiobook dates show the UK and US where known; TV shows use their home country’s air dates.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
+  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Audiobook data from Apple Books. Book series from Wikidata. Game data from RAWG. Film and audiobook dates show the UK and US where known; TV shows use their home country’s air dates.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
   document.getElementById('kf').addEventListener('submit', async e => {
     e.preventDefault();
     const v = document.getElementById('k').value.trim().replace(/\s+/g, '');
@@ -747,6 +874,8 @@ view.addEventListener('click', e => {
   if (h) { e.stopPropagation(); const it = JSON.parse(h.dataset.fav); const on = toggleFav(it); h.classList.toggle('on', on); h.setAttribute('aria-label', (on ? 'Remove from' : 'Add to') + ' favourites'); return; }
   const fb = e.target.closest('[data-favbtn]');
   if (fb) { const it = JSON.parse(fb.dataset.favbtn); const on = toggleFav(it); fb.classList.toggle('on', on); fb.querySelector('span').textContent = on ? fb.dataset.on : fb.dataset.off; return; }
+  const sf = e.target.closest('[data-find]');
+  if (sf) { searchState = { q: JSON.parse(sf.dataset.find), filter: 'book', results: null }; location.hash = '#/search'; return; }
   const r = e.target.closest('[data-go]');
   if (r && !e.target.closest('a,button')) location.hash = r.dataset.go;
 });

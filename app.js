@@ -164,90 +164,86 @@ async function upcomingGames() {
 }
 
 /* ---------- Series: Audible catalogue (books), TMDB collections (films), RAWG game series ---------- */
-const AUD = { GB: 'https://api.audible.co.uk', US: 'https://api.audible.com' };
-function audible(cc, path, params = {}) {
-  const url = AUD[cc] + '/1.0/catalog' + path + '?' + new URLSearchParams(params);
+const norm = s => String(s || '').toLowerCase().replace(/\(.*?\)|\[.*?\]/g, ' ').replace(/&/g, ' and ').replace(/[’']/g, '').replace(/^(the|a|an) /, '').replace(/[^a-z0-9]+/g, ' ').replace(/^(the|a|an) /, '').trim();
+const mainTitle = s => String(s || '').replace(/\s*[\(\[].*?[\)\]]/g, '').split(/:| - /)[0].trim();
+const sameTitle = (a, b) => { const x = norm(mainTitle(a)), y = norm(mainTitle(b)); return !!x && x === y; };
+const sameAuthor = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && (x.includes(y) || y.includes(x) || x.split(' ').pop() === y.split(' ').pop()); };
+/* Book series come from Wikidata (free, works from a phone browser). */
+function wikidata(query) {
+  const url = 'https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(query);
   if (mem.has(url)) return mem.get(url);
-  const p = fetch(url).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  const p = fetch(url, { headers: { accept: 'application/sparql-results+json' } }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
   mem.set(url, p); p.catch(() => mem.delete(url));
   return p;
 }
-const norm = s => String(s || '').toLowerCase().replace(/\(.*?\)|\[.*?\]/g, ' ').replace(/[’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
-const mainTitle = s => norm(String(s || '').split(/[:(]/)[0]);
-const sameTitle = (a, b) => { const x = mainTitle(a), y = mainTitle(b); return !!x && !!y && (x === y || norm(a) === norm(b)); };
-/* Find the Audible series an Apple Books audiobook belongs to. */
-async function bookSeries(title, author) {
-  for (const cc of ['GB', 'US']) {
-    const d = await audible(cc, '/products', { keywords: mainTitle(title) + ' ' + (author || ''), num_results: 10, products_sort_by: 'Relevance', response_groups: 'series,product_attrs,contributors' }).catch(() => null);
-    const ps = (d?.products || []).filter(p => p.series?.length);
-    const auth = norm(author);
-    const hit = ps.find(p => sameTitle(p.title, title) && (!auth || (p.authors || []).some(a => auth.includes(norm(a.name)) || norm(a.name).includes(auth))))
-      || ps.find(p => sameTitle(p.title, title));
-    if (!hit) continue;
-    const s = hit.series[0];
-    const books = await seriesBooks(cc, s.asin, hit.authors || []);
-    if (books.length > 1) return { cc, name: s.title, asin: s.asin, current: s.sequence, books };
+async function bookSeries(title, author, artistId) {
+  const t = mainTitle(title).replace(/["\\]/g, '');
+  if (!t) return null;
+  const d = await wikidata(`SELECT ?b ?bLabel ?authorLabel ?series ?seriesLabel ?book ?bookLabel ?ord ?date WHERE {
+    SERVICE wikibase:mwapi { bd:serviceParam wikibase:endpoint "www.wikidata.org"; wikibase:api "EntitySearch"; mwapi:search "${t}"; mwapi:language "en". ?b wikibase:apiOutputItem mwapi:item. }
+    ?b wdt:P50 ?author; wdt:P179 ?series.
+    ?book wdt:P179 ?series.
+    OPTIONAL { ?book p:P179 ?st. ?st ps:P179 ?series; pq:P1545 ?ord. }
+    OPTIONAL { ?book wdt:P577 ?date. }
+    SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  } LIMIT 400`);
+  const rows = (d.results?.bindings || []).filter(r => sameTitle(r.bLabel?.value, title) && (!author || sameAuthor(r.authorLabel?.value, author)));
+  if (!rows.length) return null;
+  // A book can sit in more than one series (e.g. a trilogy inside a saga): use the longest.
+  const bySeries = new Map();
+  for (const r of rows) {
+    const k = r.series.value;
+    if (!bySeries.has(k)) bySeries.set(k, { name: r.seriesLabel.value, items: new Map() });
+    const it = bySeries.get(k).items;
+    const id = r.book.value, ord = r.ord?.value || '', date = r.date?.value || '';
+    const cur = it.get(id);
+    if (!cur) it.set(id, { title: r.bookLabel.value, ord, date });
+    else { if (!cur.ord && ord) cur.ord = ord; if (date && (!cur.date || date < cur.date)) cur.date = date; }
   }
-  return null;
+  const isNum = o => /^\d+(\.\d+)?$/.test(o);
+  const pick = [...bySeries.values()].map(sr => {
+    let items = [...sr.items.values()].filter(x => !/^Q\d+$/.test(x.title) && norm(x.title) !== norm(sr.name));
+    const numbered = items.filter(x => isNum(x.ord));
+    // One entry per book number; anything without a number (novellas, extras) goes at the end by date.
+    const seen = new Map();
+    for (const x of numbered.sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1)) if (!seen.has(x.ord)) seen.set(x.ord, x);
+    const main = [...seen.values()].sort((a, b) => parseFloat(a.ord) - parseFloat(b.ord));
+    const extra = items.filter(x => !isNum(x.ord) && !main.some(m => norm(m.title) === norm(x.title))).sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1);
+    return { name: sr.name.replace(/ series$/i, ''), books: main.length >= 2 ? [...main, ...extra.map(x => ({ ...x, ord: '' }))] : items.sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1).map(x => ({ ...x, ord: '' })), n: main.length };
+  }).filter(x => x.books.length >= 2).sort((a, b) => b.n - a.n || b.books.length - a.books.length)[0];
+  if (!pick) return null;
+  // Match each book to its audiobook from the author's Apple Books list for covers, dates and links.
+  const ab = artistId ? await authorBooks(artistId).catch(() => ({ books: [] })) : { books: [] };
+  for (const b of pick.books) {
+    const m = ab.books.filter(x => sameTitle(x.collectionName, b.title) && !/box set|books \d|omnibus|collection/i.test(x.collectionName))
+      .sort((x, y) => (pDate(x.releaseDate) || 0) - (pDate(y.releaseDate) || 0))[0];
+    b.pub = b.date ? pDate(b.date) : null;
+    if (m) { b.id = m.collectionId; b.img = art(m.artworkUrl100, 200); b.adate = pDate(m.releaseDate); }
+  }
+  return pick;
 }
-/* All books in an Audible series, one edition per book number, in reading order. */
-async function seriesBooks(cc, asin, authors) {
-  const d = await audible(cc, '/products/' + asin, { response_groups: 'relationships' });
-  const rel = (d.product?.relationships || []).filter(r => r.relationship_type === 'series' && r.relationship_to_product === 'child');
-  const asins = [...new Set(rel.map(r => r.asin))];
-  const prods = [];
-  for (let i = 0; i < asins.length; i += 40) {
-    const p = await audible(cc, '/products', { asins: asins.slice(i, i + 40).join(','), response_groups: 'series,product_attrs,contributors,media', image_sizes: '300' }).catch(() => ({ products: [] }));
-    prods.push(...(p.products || []));
-  }
-  const names = authors.map(a => norm(a.name));
-  const seqOf = p => { const r = rel.find(x => x.asin === p.asin); return r?.sequence || p.series?.find(x => x.asin === asin)?.sequence || ''; };
-  const score = p => (p.content_type === 'Product' ? 4 : 0) + (p.format_type === 'unabridged' ? 2 : 0) + ((p.authors || []).some(a => names.includes(norm(a.name))) ? 2 : 0) + (/^BK_GRPH|dramati[sz]ed|graphic audio/i.test((p.sku_lite || '') + ' ' + p.title + ' ' + (p.subtitle || '')) ? -5 : 0);
-  const best = new Map();
-  for (const p of prods) {
-    const seq = seqOf(p);
-    if (!seq || /[-,]/.test(seq) || /box set|boxed set|books? \d+\s*(-|to|&)/i.test(p.title)) continue; // skip omnibus editions
-    const cur = best.get(seq);
-    if (!cur || score(p) > score(cur) || (score(p) === score(cur) && (p.release_date || '9') < (cur.release_date || '9'))) best.set(seq, p);
-  }
-  return [...best.entries()].map(([seq, p]) => ({ seq, asin: p.asin, title: p.title, author: (p.authors || []).map(a => a.name).join(', '), date: pDate(p.release_date), img: p.product_images?.['300'] || '' }))
-    .sort((a, b) => parseFloat(a.seq) - parseFloat(b.seq) || (a.date || 0) - (b.date || 0));
-}
-/* Open an Audible series entry as an Apple Books page when we can match it. */
-async function bookFromAudible(asin) {
-  for (const cc of ['GB', 'US']) {
-    const d = await audible(cc, '/products/' + asin, { response_groups: 'series,product_attrs,contributors,media,product_desc', image_sizes: '500' }).catch(() => null);
-    if (d?.product?.title) return { cc, p: d.product };
-  }
-  throw new Error('HTTP 404');
-}
-async function matchItunes(title, author) {
-  const term = mainTitle(title) + ' ' + (author || '').split(',')[0];
-  for (const cc of ['GB', 'US']) {
-    const d = await itunes('search', { term, media: 'audiobook', entity: 'audiobook', limit: 25 }, cc).catch(() => ({ results: [] }));
-    const auth = norm((author || '').split(',')[0]);
-    const r = (d.results || []).find(r => sameTitle(r.collectionName, title) && (!auth || norm(r.artistName).includes(auth) || auth.includes(norm(r.artistName))));
-    if (r) return r.collectionId;
-  }
-  return null;
-}
-const seqLabel = s => 'Book ' + s;
 function bookSeriesHtml(s, curTitle) {
   const t = today();
+  const short = d => fmt(d, { day: 'numeric', month: 'short', year: 'numeric' });
   const rows = s.books.map(b => {
-    const cur = sameTitle(b.title, curTitle) || b.seq === s.current;
-    const fut = b.date && b.date > t;
-    const when = b.date ? (fut ? `<div class="d when">Out ${esc(fmt(b.date, { day: 'numeric', month: 'short', year: 'numeric' }))} · ${esc(rel(b.date))}</div>` : `<div class="s">${esc(fmt(b.date, { day: 'numeric', month: 'short', year: 'numeric' }))}</div>`) : '<div class="s">Date not listed</div>';
-    return `<div class="row ser${cur ? ' cur' : ''}"${cur ? '' : ` data-go="#/abook/${esc(b.asin)}"`}>
+    const cur = sameTitle(b.title, curTitle);
+    let when;
+    if (b.adate && b.adate > t) when = `<div class="d when">Audiobook out ${esc(short(b.adate))} · ${esc(rel(b.adate))}</div>`;
+    else if (b.adate) when = `<div class="s">Audiobook ${esc(short(b.adate))}</div>`;
+    else if (b.pub && b.pub > t) when = `<div class="d when">Book out ${esc(short(b.pub))}</div><div class="s">No audiobook listed yet</div>`;
+    else if (b.pub) when = `<div class="s">Published ${esc(year(b.date))} · no audiobook found</div>`;
+    else when = '<div class="d nodate">Not out yet · no date announced</div>';
+    const go = cur ? '' : b.id ? ` data-go="#/book/${b.id}"` : ` data-find='${esc(JSON.stringify(b.title))}'`;
+    return `<div class="row ser${cur ? ' cur' : ''}"${go}>
       ${b.img ? `<img class="po" loading="lazy" alt="" src="${esc(b.img)}">` : '<div class="po"></div>'}
-      <div class="tx"><div class="num">${esc(seqLabel(b.seq))}${cur ? ' · <b>This book</b>' : ''}</div><div class="t">${esc(b.title)}</div>${when}</div></div>`;
+      <div class="tx"><div class="num">${b.ord ? 'Book ' + esc(b.ord) : 'Extra'}${cur ? ' · <b>This book</b>' : ''}</div><div class="t">${esc(b.title)}</div>${when}</div></div>`;
   });
   const n = s.books.length, show = 12;
-  const curIdx = s.books.findIndex(b => sameTitle(b.title, curTitle) || b.seq === s.current);
+  const curIdx = Math.max(0, s.books.findIndex(b => sameTitle(b.title, curTitle)));
   const start = n > show ? Math.max(0, Math.min(curIdx - 2, n - show)) : 0;
   const hidden = n > show;
-  return `<h2>${esc(s.name)} series <small>${n} books</small></h2><div id="serlist">${rows.map((r, i) => hidden && (i < start || i >= start + show) ? r.replace('class="row ser', 'hidden class="row ser') : r).join('')}</div>
-    ${hidden ? `<button class="more" id="serall">Show all ${n} books in order</button>` : ''}<p class="note">Series order from Audible.</p>`;
+  return `<h2>${esc(s.name)}${/saga|series|trilogy|cycle|chronicles|sequence|quartet|duology/i.test(s.name) ? '' : ' series'} <small>${n} books</small></h2><div id="serlist">${rows.map((r, i) => hidden && (i < start || i >= start + show) ? r.replace('class="row ser', 'hidden class="row ser') : r).join('')}</div>
+    ${hidden ? `<button class="more" id="serall">Show all ${n} books in order</button>` : ''}<p class="note">Series order from Wikidata; audiobook dates from Apple Books.</p>`;
 }
 function wireSeries() {
   const b = document.getElementById('serall');
@@ -767,35 +763,7 @@ async function vBook(id) {
     ${r.artistId ? `<div class="pad" style="margin-top:16px"><a class="btn" href="#/author/${r.artistId}">More audiobooks by ${esc(r.artistName)}</a></div>` : ''}
     <p class="note">Audiobook data from Apple Books (UK and US stores). Dates can differ slightly on Audible.</p>`;
   wireDetail();
-  fillLater(bookSeries(r.collectionName, r.artistName), sr => bookSeriesHtml(sr, r.collectionName), wireSeries);
-}
-
-/* A book reached from a series list: show its Apple Books page if it's there, otherwise a page from Audible's details. */
-async function vAudibleBook(asin) {
-  setTitle('', null, true);
-  view.innerHTML = spinner;
-  let a; try { a = await bookFromAudible(asin); } catch (e) { return showErr(e); }
-  const p = a.p, author = (p.authors || []).map(x => x.name).join(', ');
-  const h = location.hash;
-  const id = await matchItunes(p.title, author).catch(() => null);
-  if (location.hash !== h) return;
-  if (id) { history.replaceState(null, '', '#/book/' + id); stack[stack.length - 1] = '#/book/' + id; lastHash = '#/book/' + id; return vBook(id); }
-  setTitle(p.title, null, true);
-  const d = pDate(p.release_date), fut = d && d > today();
-  const s = (p.series || [])[0];
-  const site = a.cc === 'GB' ? 'https://www.audible.co.uk' : 'https://www.audible.com';
-  const pic = p.product_images?.['500'] || '';
-  view.innerHTML = `<div class="hero" style="background-image:url('${esc(pic)}');filter:blur(0)"></div>
-    <div class="head"><img alt="" src="${esc(pic)}" style="height:104px"><div><h1>${esc(p.title)}</h1><div class="s">${esc(author)}</div><div class="s">${['Audiobook', s ? s.title + ', book ' + s.sequence : '', year(p.release_date)].filter(Boolean).map(esc).join(' · ')}</div></div></div>
-    <div class="acts">${fut ? calBtn(p.title + ' audiobook', d, 'Audiobook by ' + author) : ''}</div>
-    ${d ? `<div class="key${fut ? '' : ' grey'}"><div class="lab">${fut ? 'Audiobook out' : 'Released'} · Audible ${a.cc === 'GB' ? 'UK' : 'US'}</div><div class="big">${esc(fmt(d))}</div>${fut ? `<div class="sm"><b>${esc(rel(d))}</b></div>` : ''}</div>` : ''}
-    <div class="card small"><p>This one isn't in Apple Books yet, so it can't be saved to favourites. Following the author will still pick it up once it's listed.</p></div>
-    ${p.merchandising_summary || p.publisher_summary ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(plain(p.merchandising_summary || p.publisher_summary))}</p>${plain(p.merchandising_summary || p.publisher_summary).length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
-    ${s ? seriesSlot : ''}
-    <h2>Listen</h2><div class="acts" style="padding-top:0"><a class="btn" href="${esc(site + '/pd/' + p.asin)}" target="_blank" rel="noopener">Audible</a></div>
-    <p class="note">Audiobook data from Audible.</p>`;
-  wireDetail();
-  if (s) fillLater(seriesBooks(a.cc, s.asin, p.authors || []).then(books => books.length > 1 ? { cc: a.cc, name: s.title, asin: s.asin, current: s.sequence, books } : null), sr => bookSeriesHtml(sr, p.title), wireSeries);
+  fillLater(bookSeries(r.collectionName, r.artistName, r.artistId), sr => bookSeriesHtml(sr, r.collectionName), wireSeries);
 }
 
 async function vAuthor(id) {
@@ -906,6 +874,8 @@ view.addEventListener('click', e => {
   if (h) { e.stopPropagation(); const it = JSON.parse(h.dataset.fav); const on = toggleFav(it); h.classList.toggle('on', on); h.setAttribute('aria-label', (on ? 'Remove from' : 'Add to') + ' favourites'); return; }
   const fb = e.target.closest('[data-favbtn]');
   if (fb) { const it = JSON.parse(fb.dataset.favbtn); const on = toggleFav(it); fb.classList.toggle('on', on); fb.querySelector('span').textContent = on ? fb.dataset.on : fb.dataset.off; return; }
+  const sf = e.target.closest('[data-find]');
+  if (sf) { searchState = { q: JSON.parse(sf.dataset.find), filter: 'book', results: null }; location.hash = '#/search'; return; }
   const r = e.target.closest('[data-go]');
   if (r && !e.target.closest('a,button')) location.hash = r.dataset.go;
 });
@@ -925,7 +895,7 @@ function route() {
   const [, a, b] = h.split('/');
   if (stack.length > 1 && stack[stack.length - 2] === h) stack.pop(); else stack.push(h);
   lastHash = h;
-  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), book: () => vBook(+b), abook: () => vAudibleBook(b), author: () => vAuthor(+b), game: () => vGame(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
+  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), book: () => vBook(+b), author: () => vAuthor(+b), game: () => vGame(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
   requestAnimationFrame(() => window.scrollTo(0, scrollPos[h] || 0));
 }
 window.addEventListener('hashchange', route);

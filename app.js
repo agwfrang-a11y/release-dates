@@ -163,6 +163,132 @@ async function upcomingGames() {
   return (d.results || []).map(gameItem).sort((a, b) => (a.date || 9e15) - (b.date || 9e15));
 }
 
+/* ---------- Series: Audible catalogue (books), TMDB collections (films), RAWG game series ---------- */
+const AUD = { GB: 'https://api.audible.co.uk', US: 'https://api.audible.com' };
+function audible(cc, path, params = {}) {
+  const url = AUD[cc] + '/1.0/catalog' + path + '?' + new URLSearchParams(params);
+  if (mem.has(url)) return mem.get(url);
+  const p = fetch(url).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  mem.set(url, p); p.catch(() => mem.delete(url));
+  return p;
+}
+const norm = s => String(s || '').toLowerCase().replace(/\(.*?\)|\[.*?\]/g, ' ').replace(/[’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+const mainTitle = s => norm(String(s || '').split(/[:(]/)[0]);
+const sameTitle = (a, b) => { const x = mainTitle(a), y = mainTitle(b); return !!x && !!y && (x === y || norm(a) === norm(b)); };
+/* Find the Audible series an Apple Books audiobook belongs to. */
+async function bookSeries(title, author) {
+  for (const cc of ['GB', 'US']) {
+    const d = await audible(cc, '/products', { keywords: mainTitle(title) + ' ' + (author || ''), num_results: 10, products_sort_by: 'Relevance', response_groups: 'series,product_attrs,contributors' }).catch(() => null);
+    const ps = (d?.products || []).filter(p => p.series?.length);
+    const auth = norm(author);
+    const hit = ps.find(p => sameTitle(p.title, title) && (!auth || (p.authors || []).some(a => auth.includes(norm(a.name)) || norm(a.name).includes(auth))))
+      || ps.find(p => sameTitle(p.title, title));
+    if (!hit) continue;
+    const s = hit.series[0];
+    const books = await seriesBooks(cc, s.asin, hit.authors || []);
+    if (books.length > 1) return { cc, name: s.title, asin: s.asin, current: s.sequence, books };
+  }
+  return null;
+}
+/* All books in an Audible series, one edition per book number, in reading order. */
+async function seriesBooks(cc, asin, authors) {
+  const d = await audible(cc, '/products/' + asin, { response_groups: 'relationships' });
+  const rel = (d.product?.relationships || []).filter(r => r.relationship_type === 'series' && r.relationship_to_product === 'child');
+  const asins = [...new Set(rel.map(r => r.asin))];
+  const prods = [];
+  for (let i = 0; i < asins.length; i += 40) {
+    const p = await audible(cc, '/products', { asins: asins.slice(i, i + 40).join(','), response_groups: 'series,product_attrs,contributors,media', image_sizes: '300' }).catch(() => ({ products: [] }));
+    prods.push(...(p.products || []));
+  }
+  const names = authors.map(a => norm(a.name));
+  const seqOf = p => { const r = rel.find(x => x.asin === p.asin); return r?.sequence || p.series?.find(x => x.asin === asin)?.sequence || ''; };
+  const score = p => (p.content_type === 'Product' ? 4 : 0) + (p.format_type === 'unabridged' ? 2 : 0) + ((p.authors || []).some(a => names.includes(norm(a.name))) ? 2 : 0) + (/^BK_GRPH|dramati[sz]ed|graphic audio/i.test((p.sku_lite || '') + ' ' + p.title + ' ' + (p.subtitle || '')) ? -5 : 0);
+  const best = new Map();
+  for (const p of prods) {
+    const seq = seqOf(p);
+    if (!seq || /[-,]/.test(seq) || /box set|boxed set|books? \d+\s*(-|to|&)/i.test(p.title)) continue; // skip omnibus editions
+    const cur = best.get(seq);
+    if (!cur || score(p) > score(cur) || (score(p) === score(cur) && (p.release_date || '9') < (cur.release_date || '9'))) best.set(seq, p);
+  }
+  return [...best.entries()].map(([seq, p]) => ({ seq, asin: p.asin, title: p.title, author: (p.authors || []).map(a => a.name).join(', '), date: pDate(p.release_date), img: p.product_images?.['300'] || '' }))
+    .sort((a, b) => parseFloat(a.seq) - parseFloat(b.seq) || (a.date || 0) - (b.date || 0));
+}
+/* Open an Audible series entry as an Apple Books page when we can match it. */
+async function bookFromAudible(asin) {
+  for (const cc of ['GB', 'US']) {
+    const d = await audible(cc, '/products/' + asin, { response_groups: 'series,product_attrs,contributors,media,product_desc', image_sizes: '500' }).catch(() => null);
+    if (d?.product?.title) return { cc, p: d.product };
+  }
+  throw new Error('HTTP 404');
+}
+async function matchItunes(title, author) {
+  const term = mainTitle(title) + ' ' + (author || '').split(',')[0];
+  for (const cc of ['GB', 'US']) {
+    const d = await itunes('search', { term, media: 'audiobook', entity: 'audiobook', limit: 25 }, cc).catch(() => ({ results: [] }));
+    const auth = norm((author || '').split(',')[0]);
+    const r = (d.results || []).find(r => sameTitle(r.collectionName, title) && (!auth || norm(r.artistName).includes(auth) || auth.includes(norm(r.artistName))));
+    if (r) return r.collectionId;
+  }
+  return null;
+}
+const seqLabel = s => 'Book ' + s;
+function bookSeriesHtml(s, curTitle) {
+  const t = today();
+  const rows = s.books.map(b => {
+    const cur = sameTitle(b.title, curTitle) || b.seq === s.current;
+    const fut = b.date && b.date > t;
+    const when = b.date ? (fut ? `<div class="d when">Out ${esc(fmt(b.date, { day: 'numeric', month: 'short', year: 'numeric' }))} · ${esc(rel(b.date))}</div>` : `<div class="s">${esc(fmt(b.date, { day: 'numeric', month: 'short', year: 'numeric' }))}</div>`) : '<div class="s">Date not listed</div>';
+    return `<div class="row ser${cur ? ' cur' : ''}"${cur ? '' : ` data-go="#/abook/${esc(b.asin)}"`}>
+      ${b.img ? `<img class="po" loading="lazy" alt="" src="${esc(b.img)}">` : '<div class="po"></div>'}
+      <div class="tx"><div class="num">${esc(seqLabel(b.seq))}${cur ? ' · <b>This book</b>' : ''}</div><div class="t">${esc(b.title)}</div>${when}</div></div>`;
+  });
+  const n = s.books.length, show = 12;
+  const curIdx = s.books.findIndex(b => sameTitle(b.title, curTitle) || b.seq === s.current);
+  const start = n > show ? Math.max(0, Math.min(curIdx - 2, n - show)) : 0;
+  const hidden = n > show;
+  return `<h2>${esc(s.name)} series <small>${n} books</small></h2><div id="serlist">${rows.map((r, i) => hidden && (i < start || i >= start + show) ? r.replace('class="row ser', 'hidden class="row ser') : r).join('')}</div>
+    ${hidden ? `<button class="more" id="serall">Show all ${n} books in order</button>` : ''}<p class="note">Series order from Audible.</p>`;
+}
+function wireSeries() {
+  const b = document.getElementById('serall');
+  if (b) b.addEventListener('click', () => { document.querySelectorAll('#serlist [hidden]').forEach(x => x.hidden = false); b.remove(); });
+}
+/* Fill a placeholder once the slower series lookup comes back, if the person is still on that page. */
+function fillLater(promise, html, wire) {
+  const h = location.hash;
+  promise.then(v => {
+    const el = document.getElementById('series');
+    if (!el || location.hash !== h) return;
+    el.innerHTML = v ? html(v) : '';
+    if (v && wire) wire();
+  }).catch(() => { const el = document.getElementById('series'); if (el && location.hash === h) el.innerHTML = ''; });
+}
+const seriesSlot = '<div id="series"><h2>Series</h2><div class="spin sm" role="status" aria-label="Loading series"></div></div>';
+function filmSeriesHtml(c, curId) {
+  const parts = (c.parts || []).slice().sort((a, b) => (pDate(a.release_date) || 9e15) - (pDate(b.release_date) || 9e15));
+  const t = today();
+  return `<h2>${esc(c.name)} <small>${parts.length} films</small></h2><div class="scr">${parts.map((p, i) => {
+    const d = pDate(p.release_date);
+    const sub = (i + 1) + ' · ' + (d ? (d > t ? 'Out ' + fmt(d, { day: 'numeric', month: 'short', year: 'numeric' }) : year(p.release_date)) : 'Date TBA');
+    return p.id === curId ? posterCard({ type: 'movie', id: p.id, title: p.title, poster: p.poster_path, sub: sub + ' · This film' }).replace('class="pcard"', 'class="pcard cur"') : posterCard({ type: 'movie', id: p.id, title: p.title, poster: p.poster_path, sub });
+  }).join('')}</div>`;
+}
+async function gameSeries(g) {
+  const d = await rawg('/games/' + g.id + '/game-series', { page_size: 40 });
+  const list = [{ id: g.id, name: g.name, released: g.released, tba: g.tba, background_image: g.background_image }, ...(d.results || []).filter(x => x.id !== g.id)];
+  if (list.length < 2) return null;
+  return list.sort((a, b) => ((a.tba || !a.released) ? 9e15 : pDate(a.released)) - ((b.tba || !b.released) ? 9e15 : pDate(b.released)));
+}
+function gameSeriesHtml(list, curId) {
+  const t = today();
+  return `<h2>In the same series <small>${list.length} games</small></h2><div class="scr">${list.map(x => {
+    const d = x.tba ? null : pDate(x.released);
+    const sub = d ? (d > t ? 'Out ' + fmt(d, { day: 'numeric', month: 'short', year: 'numeric' }) : year(x.released)) : 'Date TBA';
+    const c = posterCard({ type: 'game', id: x.id, title: x.name, poster: rimg(x.background_image, 420), sub: x.id === curId ? sub + ' · This game' : sub });
+    return x.id === curId ? c.replace('class="pcard"', 'class="pcard cur wide"') : c.replace('class="pcard"', 'class="pcard wide"');
+  }).join('')}</div>`;
+}
+
 /* ---------- date logic ---------- */
 const RTYPE = { 1: 'Premiere', 2: 'Limited cinema release', 3: 'In cinemas', 4: 'Digital release', 5: 'DVD & Blu-ray', 6: 'On TV' };
 const CC = { GB: 'UK', US: 'US' };
@@ -519,9 +645,10 @@ async function vMovie(id) {
   const dateList = listFor('GB') + listFor('US');
   view.innerHTML = headHtml({ title: m.title, backdrop: m.backdrop_path, poster: m.poster_path, meta: ['Film', year(m.release_date), runtime, (m.genres || []).slice(0, 2).map(g => g.name).join(', '), m.vote_average ? '★ ' + m.vote_average.toFixed(1) : ''] }) +
     `<div class="acts">${favBtn(item)}${n?.future ? calBtn(m.title + ' – ' + n.label, n.d, (n.cc ? CC[n.cc] + ' ' : '') + n.label.toLowerCase()) : ''}</div>` + key + overview(m.overview) + dateList +
-    providers(m['watch/providers'], m.title) + trailer(m.videos) +
+    (m.belongs_to_collection ? seriesSlot : '') + providers(m['watch/providers'], m.title) + trailer(m.videos) +
     castRow(m.credits?.cast, c => c.character || '') + `<p class="note">Data from TMDB.</p>`;
   wireDetail();
+  if (m.belongs_to_collection) fillLater(tmdb('/collection/' + m.belongs_to_collection.id).then(c => (c.parts || []).length > 1 ? c : null), c => filmSeriesHtml(c, m.id));
 }
 
 async function vTv(id) {
@@ -635,10 +762,40 @@ async function vBook(id) {
     <div class="acts">${favBtn(item)}${fut ? calBtn(r.collectionName + ' audiobook', d, 'Audiobook by ' + r.artistName) : ''}</div>${key}
     ${author ? `<div class="acts">${favBtn(author, 'Following ' + r.artistName, 'Follow ' + r.artistName)}</div><p class="note">Following an author shows their new and upcoming audiobooks in Upcoming.</p>` : ''}
     ${r.description ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(plain(r.description))}</p>${plain(r.description).length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
+    ${seriesSlot}
     <h2>Listen</h2><div class="acts" style="padding-top:0">${r.collectionViewUrl ? `<a class="btn" href="${esc(r.collectionViewUrl)}" target="_blank" rel="noopener">Apple Books</a>` : ''}<a class="btn" href="${esc(audible)}" target="_blank" rel="noopener">Audible UK</a><a class="btn" href="${esc(audible.replace('audible.co.uk', 'audible.com'))}" target="_blank" rel="noopener">Audible US</a></div>
     ${r.artistId ? `<div class="pad" style="margin-top:16px"><a class="btn" href="#/author/${r.artistId}">More audiobooks by ${esc(r.artistName)}</a></div>` : ''}
     <p class="note">Audiobook data from Apple Books (UK and US stores). Dates can differ slightly on Audible.</p>`;
   wireDetail();
+  fillLater(bookSeries(r.collectionName, r.artistName), sr => bookSeriesHtml(sr, r.collectionName), wireSeries);
+}
+
+/* A book reached from a series list: show its Apple Books page if it's there, otherwise a page from Audible's details. */
+async function vAudibleBook(asin) {
+  setTitle('', null, true);
+  view.innerHTML = spinner;
+  let a; try { a = await bookFromAudible(asin); } catch (e) { return showErr(e); }
+  const p = a.p, author = (p.authors || []).map(x => x.name).join(', ');
+  const h = location.hash;
+  const id = await matchItunes(p.title, author).catch(() => null);
+  if (location.hash !== h) return;
+  if (id) { history.replaceState(null, '', '#/book/' + id); stack[stack.length - 1] = '#/book/' + id; lastHash = '#/book/' + id; return vBook(id); }
+  setTitle(p.title, null, true);
+  const d = pDate(p.release_date), fut = d && d > today();
+  const s = (p.series || [])[0];
+  const site = a.cc === 'GB' ? 'https://www.audible.co.uk' : 'https://www.audible.com';
+  const pic = p.product_images?.['500'] || '';
+  view.innerHTML = `<div class="hero" style="background-image:url('${esc(pic)}');filter:blur(0)"></div>
+    <div class="head"><img alt="" src="${esc(pic)}" style="height:104px"><div><h1>${esc(p.title)}</h1><div class="s">${esc(author)}</div><div class="s">${['Audiobook', s ? s.title + ', book ' + s.sequence : '', year(p.release_date)].filter(Boolean).map(esc).join(' · ')}</div></div></div>
+    <div class="acts">${fut ? calBtn(p.title + ' audiobook', d, 'Audiobook by ' + author) : ''}</div>
+    ${d ? `<div class="key${fut ? '' : ' grey'}"><div class="lab">${fut ? 'Audiobook out' : 'Released'} · Audible ${a.cc === 'GB' ? 'UK' : 'US'}</div><div class="big">${esc(fmt(d))}</div>${fut ? `<div class="sm"><b>${esc(rel(d))}</b></div>` : ''}</div>` : ''}
+    <div class="card small"><p>This one isn't in Apple Books yet, so it can't be saved to favourites. Following the author will still pick it up once it's listed.</p></div>
+    ${p.merchandising_summary || p.publisher_summary ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(plain(p.merchandising_summary || p.publisher_summary))}</p>${plain(p.merchandising_summary || p.publisher_summary).length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
+    ${s ? seriesSlot : ''}
+    <h2>Listen</h2><div class="acts" style="padding-top:0"><a class="btn" href="${esc(site + '/pd/' + p.asin)}" target="_blank" rel="noopener">Audible</a></div>
+    <p class="note">Audiobook data from Audible.</p>`;
+  wireDetail();
+  if (s) fillLater(seriesBooks(a.cc, s.asin, p.authors || []).then(books => books.length > 1 ? { cc: a.cc, name: s.title, asin: s.asin, current: s.sequence, books } : null), sr => bookSeriesHtml(sr, p.title), wireSeries);
 }
 
 async function vAuthor(id) {
@@ -682,10 +839,12 @@ async function vGame(id) {
     <div class="acts">${favBtn(item)}${fut ? calBtn(g.name + ' out', d, 'Game release') : ''}</div>${key}
     ${g.description_raw ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(g.description_raw)}</p>${g.description_raw.length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
     <h2>Details</h2><div class="facts">${facts.map(([a, b]) => `<div><span>${a}</span><b>${esc(b)}</b></div>`).join('')}</div>
+    ${seriesSlot}
     ${shots.results?.length ? `<h2>Screenshots</h2><div class="scr shots">${shots.results.slice(0, 10).map(s => `<div><img loading="lazy" alt="" src="${esc(rimg(s.image, 640))}"></div>`).join('')}</div>` : ''}
     <h2>Watch and buy</h2><div class="acts" style="padding-top:0"><a class="btn" href="https://www.youtube.com/results?search_query=${encodeURIComponent(g.name + ' trailer')}" target="_blank" rel="noopener">Trailers on YouTube</a>${links.map(s => `<a class="btn" href="${esc(s.url)}" target="_blank" rel="noopener">${esc(storeName[s.store_id])}</a>`).join('')}</div>
     <p class="note">Game data from <a href="https://rawg.io/games/${esc(g.slug)}" target="_blank" rel="noopener" style="text-decoration:underline">RAWG</a>. Dates are worldwide release dates.</p>`;
   wireDetail();
+  fillLater(gameSeries(g), list => gameSeriesHtml(list, g.id));
 }
 
 function vSettings() {
@@ -766,7 +925,7 @@ function route() {
   const [, a, b] = h.split('/');
   if (stack.length > 1 && stack[stack.length - 2] === h) stack.pop(); else stack.push(h);
   lastHash = h;
-  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), book: () => vBook(+b), author: () => vAuthor(+b), game: () => vGame(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
+  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), book: () => vBook(+b), abook: () => vAudibleBook(b), author: () => vAuthor(+b), game: () => vGame(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
   requestAnimationFrame(() => window.scrollTo(0, scrollPos[h] || 0));
 }
 window.addEventListener('hashchange', route);

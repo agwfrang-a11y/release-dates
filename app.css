@@ -144,3 +144,12 @@ h2 small{font-size:14px;color:var(--dim);font-weight:400;margin-left:6px}
 .shots img{width:280px;height:158px;border-radius:10px;object-fit:cover;background:var(--card2)}
 .seg{overflow-x:auto;scrollbar-width:none}.seg::-webkit-scrollbar{display:none}.seg button{flex:none}
 .key .two{display:grid;grid-template-columns:1fr 1fr;gap:14px}.key .two .big{font-size:18px}
+/* series */
+.row.ser .po{width:52px;height:52px}
+.row.ser .num{font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+.row.ser .num b{color:var(--acc)}
+.row.ser.cur{background:var(--card);box-shadow:inset 4px 0 0 var(--acc)}
+.pcard.cur img,.pcard.cur .ph{outline:3px solid var(--acc);outline-offset:-3px}
+.pcard.wide{width:200px}
+.pcard.wide img,.pcard.wide .ph{width:200px;height:113px}
+.spin.sm{width:22px;height:22px;margin:14px 16px}

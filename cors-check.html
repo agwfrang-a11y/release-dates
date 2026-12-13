@@ -1,0 +1,5 @@
+<!DOCTYPE html><meta charset="utf-8"><title>check</title><pre id="o">running…</pre><script>
+const o=document.getElementById('o');const log=s=>o.textContent+='\n'+s;
+(async()=>{for(const u of ['https://api.audible.co.uk/1.0/catalog/products?keywords=red%20rising&num_results=1&response_groups=series','https://api.audible.com/1.0/catalog/products/B00U1UU4LY?response_groups=relationships']){
+try{const r=await fetch(u);const j=await r.json();log('OK '+r.status+' '+JSON.stringify(j).slice(0,120));}catch(e){log('FAIL '+u+' '+e);}}log('done');})();
+</script>

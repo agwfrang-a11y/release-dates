@@ -687,7 +687,7 @@ function vSettings() {
     <form id="rf"><input id="rk" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your RAWG key here" value="${esc(getRawgKey())}" style="width:100%;font:inherit;font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--ink)">
     <div style="margin-top:12px"><button class="btn pri" type="submit">Save games key</button></div><div id="rm"></div></form></div>` : ''}
   ${has ? `<div class="card"><p><b>Your saved data</b></p><p class="small">Favourites, followed authors and watched episodes are kept on this phone only. ${favs().length} favourites saved.</p><button class="btn" id="cc">Refresh all dates now</button> <span id="ccm" class="small"></span></div>` : ''}
-  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Audiobook data from Apple Books. Game data from RAWG. Dates shown are for the UK where known.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
+  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Audiobook data from Apple Books. Game data from RAWG. Film and audiobook dates show the UK and US where known; TV shows use their home country’s air dates.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
   document.getElementById('kf').addEventListener('submit', async e => {
     e.preventDefault();
     const v = document.getElementById('k').value.trim().replace(/\s+/g, '');

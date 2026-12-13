@@ -283,19 +283,39 @@ async function favInfo(f) {
 }
 
 /* ---------- calendar reminder (.ics) ---------- */
-function icsLink(title, d, desc) {
-  const p = n => String(n).padStart(2, '0');
-  const ds = d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate());
-  const e = new Date(d.getTime() + 864e5);
-  const de = e.getFullYear() + p(e.getMonth() + 1) + p(e.getDate());
-  const clean = s => String(s).replace(/[\\;,]/g, m => '\\' + m).replace(/\n/g, '\\n');
-  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//NextUp//EN', 'BEGIN:VEVENT',
+const p2 = n => String(n).padStart(2, '0');
+const dstr = d => d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate());
+function icsText(title, d, desc) {
+  const ds = dstr(d), de = dstr(new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1));
+  const clean = s => String(s).replace(/[\;,]/g, m => '\\' + m).replace(/\n/g, '\\n');
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//NextUp//EN', 'METHOD:PUBLISH', 'BEGIN:VEVENT',
     'UID:' + ds + '-' + Math.random().toString(36).slice(2) + '@nextup', 'DTSTAMP:' + new Date().toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z',
     'DTSTART;VALUE=DATE:' + ds, 'DTEND;VALUE=DATE:' + de, 'SUMMARY:' + clean(title), 'DESCRIPTION:' + clean(desc || ''),
     'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + clean(title), 'TRIGGER:PT9H', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
-  return 'data:text/calendar;charset=utf-8,' + encodeURIComponent(ics);
 }
-const calBtn = (title, d, desc) => `<a class="btn" href="${icsLink(title, d, desc)}" download="reminder.ics"><svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 00-6 6v4l-2 3h16l-2-3V9a6 6 0 00-6-6zM10 19a2 2 0 004 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>Remind me</a>`;
+function googleCal(title, d, desc) {
+  const de = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+  return 'https://calendar.google.com/calendar/render?' + new URLSearchParams({ action: 'TEMPLATE', text: title, dates: dstr(d) + '/' + dstr(de), details: (desc || '') + ' (from Next Up)' });
+}
+const bell = '<svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 00-6 6v4l-2 3h16l-2-3V9a6 6 0 00-6-6zM10 19a2 2 0 004 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
+const calBtn = (title, d, desc) => `<button class="btn" data-cal='${esc(JSON.stringify({ title, d: dstr(d), desc }))}'>${bell}Remind me</button>`;
+function calSheet(btn) {
+  const old = document.getElementById('calsheet');
+  if (old) { old.remove(); return; }
+  const c = JSON.parse(btn.dataset.cal);
+  const d = new Date(+c.d.slice(0, 4), +c.d.slice(4, 6) - 1, +c.d.slice(6, 8));
+  const el = document.createElement('div');
+  el.id = 'calsheet'; el.className = 'card';
+  el.innerHTML = `<p><b>Add a reminder for ${esc(fmt(d))}</b></p><p class="small">The event is all day, with an alert at 9am.</p>
+    <div class="acts" style="padding:0"><button class="btn pri" id="calios">iPhone Calendar</button><a class="btn" target="_blank" rel="noopener" href="${esc(googleCal(c.title, d, c.desc))}">Google Calendar</a></div>
+    <p class="small" style="margin-top:12px">If iPhone shows “Save to Files” instead: save it, open the Files app, tap the file, then tap “Add to Calendar”.</p>`;
+  btn.closest('.acts').after(el);
+  el.querySelector('#calios').addEventListener('click', () => {
+    const url = URL.createObjectURL(new Blob([icsText(c.title, d, c.desc)], { type: 'text/calendar' }));
+    location.href = url;
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  });
+}
 
 /* ---------- rendering pieces ---------- */
 const BADGE = { tv: ['tv', 'TV'], movie: ['film', 'FILM'], book: ['book', 'AUDIOBOOK'], author: ['book', 'AUTHOR'], game: ['game', 'GAME'] };
@@ -721,6 +741,8 @@ function wireDetail() {
   if (ovm) ovm.addEventListener('click', () => { document.getElementById('ov').classList.remove('clamp'); ovm.remove(); });
 }
 view.addEventListener('click', e => {
+  const cb = e.target.closest('[data-cal]');
+  if (cb) { calSheet(cb); return; }
   const h = e.target.closest('[data-fav]');
   if (h) { e.stopPropagation(); const it = JSON.parse(h.dataset.fav); const on = toggleFav(it); h.classList.toggle('on', on); h.setAttribute('aria-label', (on ? 'Remove from' : 'Add to') + ' favourites'); return; }
   const fb = e.target.closest('[data-favbtn]');

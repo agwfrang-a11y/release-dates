@@ -253,6 +253,16 @@ async function appleBookSeries(title, artistId) {
   if (books.size < 2) return null;
   const list = [...books.values()];
   for (const b of list) b.ord = nums.get(norm(b.title)) || '';
+  if (list.some(b => b.ord)) { // fill an obvious gap, e.g. book 1 listed without its number
+    list.sort((a, b) => (a.adate || 9e15) - (b.adate || 9e15));
+    const has = n => list.some(b => +b.ord === n);
+    list.forEach((b, i) => {
+      if (b.ord || /vignette|volume|collection|novella|short stor|anthology/i.test(b.title)) return;
+      const nx = list[i + 1]?.ord, pv = list[i - 1]?.ord;
+      if (nx && +nx > 1 && !has(+nx - 1)) b.ord = String(+nx - 1);
+      else if (pv && !has(+pv + 1)) b.ord = String(+pv + 1);
+    });
+  }
   const allNum = list.every(b => b.ord);
   list.sort((a, b) => allNum ? parseFloat(a.ord) - parseFloat(b.ord) : (a.adate || 9e15) - (b.adate || 9e15));
   return { name: me.series, books: list, byDate: !allNum };

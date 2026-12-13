@@ -29,7 +29,7 @@ function setWatched(id, set) { store.set('w.' + id, [...set]); }
 
 /* ---------- helpers ---------- */
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const img = (path, size) => path ? IMG + size + path : '';
+const img = (path, size) => path ? (/^https?:/.test(path) ? path : IMG + size + path) : '';
 const pDate = s => { if (!s) return null; const [y, m, d] = s.slice(0, 10).split('-').map(Number); return y ? new Date(y, (m || 1) - 1, d || 1) : null; };
 const today = () => { const n = new Date(); return new Date(n.getFullYear(), n.getMonth(), n.getDate()); };
 const daysTo = d => Math.round((d - today()) / 864e5);
@@ -70,6 +70,85 @@ async function tmdb(path, params = {}) {
 }
 const getMovie = id => tmdb('/movie/' + id, { append_to_response: 'release_dates,credits,videos,watch/providers' });
 const getTv = id => tmdb('/tv/' + id, { append_to_response: 'aggregate_credits,videos,watch/providers' });
+
+/* ---------- Audiobooks: Apple Books (iTunes Search API, no key, JSONP) ---------- */
+function jsonp(url) {
+  if (mem.has(url)) return mem.get(url);
+  const p = new Promise((res, rej) => {
+    const cb = 'nu_cb_' + Math.random().toString(36).slice(2);
+    const s = document.createElement('script');
+    const done = () => { delete window[cb]; s.remove(); clearTimeout(t); };
+    const t = setTimeout(() => { done(); rej(new Error('timeout')); }, 15000);
+    window[cb] = d => { done(); res(d); };
+    s.onerror = () => { done(); rej(new Error('net')); };
+    s.src = url + (url.includes('?') ? '&' : '?') + 'callback=' + cb;
+    document.head.appendChild(s);
+  });
+  mem.set(url, p); p.catch(() => mem.delete(url));
+  return p;
+}
+const itunes = (path, params) => jsonp('https://itunes.apple.com/' + path + '?' + new URLSearchParams({ country: REGION.toLowerCase(), ...params }));
+const art = (u, n) => u ? u.replace(/\/\d+x\d+(bb)?\.(jpg|png|webp)$/i, `/${n}x${n}bb.jpg`) : '';
+const bookItem = r => ({ type: 'book', id: r.collectionId, title: r.collectionName, poster: art(r.artworkUrl100, 300), year: year(r.releaseDate), sub: r.artistName, date: pDate(r.releaseDate), raw: r });
+async function searchBooks(term) {
+  const d = await itunes('search', { term, media: 'audiobook', entity: 'audiobook', limit: 50 });
+  return (d.results || []).filter(r => r.collectionId).map(bookItem);
+}
+async function getBook(id) {
+  const d = await itunes('lookup', { id });
+  const r = (d.results || [])[0];
+  if (!r) throw new Error('HTTP 404');
+  return r;
+}
+async function authorBooks(id) {
+  let d = await itunes('lookup', { id, entity: 'audiobook', limit: 200 }).catch(() => ({ results: [] }));
+  let artist = (d.results || []).find(r => r.wrapperType === 'artist');
+  let books = (d.results || []).filter(r => r.collectionId && r.wrapperType !== 'artist');
+  const name = artist?.artistName || store.get('an.' + id, '');
+  if (books.length < 2 && name) {
+    const s = await itunes('search', { term: name, media: 'audiobook', entity: 'audiobook', attribute: 'authorTerm', limit: 200 }).catch(() => ({ results: [] }));
+    const more = (s.results || []).filter(r => r.collectionId && (r.artistId === +id || r.artistName === name));
+    const seen = new Set(books.map(b => b.collectionId));
+    books = books.concat(more.filter(b => !seen.has(b.collectionId)));
+  }
+  books.sort((a, b) => (pDate(b.releaseDate) || 0) - (pDate(a.releaseDate) || 0));
+  return { name: name || books[0]?.artistName || 'Author', books };
+}
+function plain(html) {
+  if (!html) return '';
+  const h = String(html).replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n');
+  return (new DOMParser().parseFromString(h, 'text/html').body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/* ---------- Games: RAWG (free key) ---------- */
+const getRawgKey = () => store.get('rawg', '');
+const PLAT = '4,1,186'; // PC, Xbox One, Xbox Series X|S
+const PLAT_NAME = { pc: 'PC', 'xbox-one': 'Xbox One', 'xbox-series-x': 'Xbox Series X|S', 'xbox360': 'Xbox 360' };
+async function rawg(path, params = {}) {
+  const url = 'https://api.rawg.io/api' + path + '?' + new URLSearchParams({ key: getRawgKey(), ...params });
+  if (mem.has(url)) return mem.get(url);
+  const p = fetch(url).then(async r => {
+    if (r.status === 401 || r.status === 403) throw new Error('RAWGKEY');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  });
+  mem.set(url, p); p.catch(() => mem.delete(url));
+  return p;
+}
+const rimg = (u, w) => u ? u.replace('/media/', `/media/resize/${w}/-/`) : '';
+const platsOf = g => (g.platforms || []).map(p => p.platform);
+const myPlats = g => platsOf(g).filter(p => PLAT_NAME[p.slug]).map(p => PLAT_NAME[p.slug]);
+const gameItem = g => ({ type: 'game', id: g.id, title: g.name, poster: rimg(g.background_image, 420), year: g.tba ? 'TBA' : year(g.released), sub: myPlats(g).join(', '), date: g.tba ? null : pDate(g.released) });
+const ymd = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+async function searchGames(term) {
+  const d = await rawg('/games', { search: term, platforms: PLAT, page_size: 30, search_precise: 'true' });
+  return (d.results || []).map(gameItem);
+}
+async function upcomingGames() {
+  const t = today(), e = new Date(t); e.setFullYear(e.getFullYear() + 1);
+  const d = await rawg('/games', { dates: ymd(t) + ',' + ymd(e), platforms: PLAT, ordering: '-added', page_size: 30 });
+  return (d.results || []).map(gameItem).sort((a, b) => (a.date || 9e15) - (b.date || 9e15));
+}
 
 /* ---------- date logic ---------- */
 const RTYPE = { 1: 'Premiere', 2: 'Limited cinema release', 3: 'In cinemas', 4: 'Digital release', 5: 'DVD & Blu-ray', 6: 'On TV' };
@@ -143,6 +222,22 @@ async function favInfo(f) {
     const m = await getMovie(f.id);
     const n = filmNext(m);
     v = { d: n?.future ? n.d : null, line: n ? n.label : 'No date yet', out: n && !n.future, title: m.title, poster: m.poster_path };
+  } else if (f.type === 'book') {
+    const r = await getBook(f.id);
+    const d = pDate(r.releaseDate), fut = d && d >= today();
+    v = { d: fut ? d : null, line: fut ? 'Audiobook out · ' + r.artistName : 'Audiobook · ' + r.artistName, out: !fut, title: r.collectionName, poster: art(r.artworkUrl100, 300) };
+  } else if (f.type === 'author') {
+    const a = await authorBooks(f.id);
+    const t = today();
+    const up = a.books.filter(b => pDate(b.releaseDate) >= t).sort((x, y) => pDate(x.releaseDate) - pDate(y.releaseDate));
+    const latest = a.books[0];
+    v = up.length ? { d: pDate(up[0].releaseDate), line: 'New audiobook: ' + up[0].collectionName, title: a.name }
+      : { d: null, out: true, line: latest ? 'Latest: ' + latest.collectionName + ' (' + fmt(pDate(latest.releaseDate), { month: 'short', year: 'numeric' }) + ')' : 'No audiobooks found', title: a.name };
+  } else if (f.type === 'game') {
+    if (!getRawgKey()) throw new Error('RAWGKEY');
+    const g = await rawg('/games/' + f.id);
+    const d = g.tba ? null : pDate(g.released), fut = d && d >= today();
+    v = { d: fut ? d : null, kind: g.tba || !d ? 'tba' : '', out: d && !fut, line: (g.tba || !d ? 'Date to be announced' : fut ? 'Game out' : 'Released ' + fmt(d)) + (myPlats(g).length ? ' · ' + myPlats(g).join(', ') : ''), title: g.name, poster: rimg(g.background_image, 420) };
   } else {
     const tv = await getTv(f.id);
     const s = tvState(tv);
@@ -168,12 +263,13 @@ function icsLink(title, d, desc) {
 const calBtn = (title, d, desc) => `<a class="btn" href="${icsLink(title, d, desc)}" download="reminder.ics"><svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 00-6 6v4l-2 3h16l-2-3V9a6 6 0 00-6-6zM10 19a2 2 0 004 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>Remind me</a>`;
 
 /* ---------- rendering pieces ---------- */
+const BADGE = { tv: ['tv', 'TV'], movie: ['film', 'FILM'], book: ['book', 'AUDIOBOOK'], author: ['book', 'AUTHOR'], game: ['game', 'GAME'] };
 function rowHtml(it, extra) {
   const fav = isFav(it.type, it.id);
   return `<div class="row" data-go="#/${it.type}/${it.id}">
     ${it.poster ? `<img class="po" loading="lazy" alt="" src="${img(it.poster, 'w154')}">` : '<div class="po"></div>'}
     <div class="tx"><div class="t">${esc(it.title)}</div>
-      <div class="s"><span class="badge ${it.type === 'tv' ? 'tv' : 'film'}">${it.type === 'tv' ? 'TV' : 'FILM'}</span>${esc(it.year || 'Year unknown')}${it.sub ? ' · ' + esc(it.sub) : ''}</div>
+      <div class="s"><span class="badge ${BADGE[it.type][0]}">${BADGE[it.type][1]}</span>${esc(it.year || 'Year unknown')}${it.sub ? ' · ' + esc(it.sub) : ''}</div>
       ${extra || ''}</div>
     <button class="heart${fav ? ' on' : ''}" aria-label="${fav ? 'Remove from' : 'Add to'} favourites" data-fav='${esc(JSON.stringify({ type: it.type, id: it.id, title: it.title, poster: it.poster, year: it.year }))}'>${heartSvg}</button>
   </div>`;
@@ -194,20 +290,49 @@ function showErr(e) {
 }
 
 /* ---------- views ---------- */
+const SEGS = { all: 'All', movie: 'Films', tv: 'TV shows', book: 'Audiobooks', game: 'Games' };
+const rawgNote = '<p class="note">Game data from <a href="https://rawg.io" target="_blank" rel="noopener" style="text-decoration:underline">RAWG</a>.</p>';
 let searchState = { q: '', filter: 'all', results: null };
+async function searchAll(term) {
+  const tasks = [
+    Promise.all([tmdb('/search/multi', { query: term, include_adult: 'false', region: REGION }),
+      tmdb('/search/multi', { query: term, include_adult: 'false', region: REGION, page: 2 }).catch(() => ({ results: [] }))])
+      .then(([a, b]) => [...a.results, ...(a.total_pages > 1 ? b.results : [])].filter(r => r.media_type === 'movie' || r.media_type === 'tv').map(fromResult)),
+    searchBooks(term).catch(() => []),
+    getRawgKey() ? searchGames(term).catch(e => { if (e.message === 'RAWGKEY') return [{ type: 'gamekeyerr' }]; return []; }) : Promise.resolve([])
+  ];
+  const [screen, books, games] = await Promise.all(tasks);
+  return [...screen, ...books, ...games];
+}
 async function vSearch() {
   if (needKey()) return;
   setTitle('Search', 'search');
-  view.innerHTML = `<form class="searchbar" id="sf" role="search"><input id="q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" placeholder="Search films and TV shows" value="${esc(searchState.q)}"></form>
-    <div class="seg" id="seg">${['all', 'movie', 'tv'].map(f => `<button data-f="${f}" class="${searchState.filter === f ? 'on' : ''}">${{ all: 'All', movie: 'Films', tv: 'TV shows' }[f]}</button>`).join('')}</div>
+  view.innerHTML = `<form class="searchbar" id="sf" role="search"><input id="q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" placeholder="Films, TV, audiobooks, games" value="${esc(searchState.q)}"></form>
+    <div class="seg" id="seg">${Object.keys(SEGS).map(f => `<button data-f="${f}" class="${searchState.filter === f ? 'on' : ''}">${SEGS[f]}</button>`).join('')}</div>
     <div id="res"></div>`;
   const q = document.getElementById('q');
   const res = document.getElementById('res');
   let timer, seq = 0;
+  const noGames = `<div class="card"><p><b>Games need one more free key</b></p><p class="small">Game dates come from RAWG, a free games database. Add your RAWG key in Settings to search games.</p><a class="btn" href="#/settings">Open Settings</a></div>`;
+  const badGames = `<div class="card"><p class="err" style="margin:0">Your RAWG key isn't working. Check it in <a href="#/settings" style="color:var(--acc)">Settings</a>.</p></div>`;
   const draw = () => {
-    const list = (searchState.results || []).filter(r => searchState.filter === 'all' || r.type === searchState.filter);
     if (!searchState.q) return;
-    res.innerHTML = list.length ? list.map(it => rowHtml(it)).join('') : `<div class="empty"><b>Nothing found</b>Try a different spelling or fewer words.</div>`;
+    const all = searchState.results || [];
+    const keyErr = all.some(r => r.type === 'gamekeyerr');
+    const list = all.filter(r => r.type !== 'gamekeyerr');
+    const f = searchState.filter;
+    if (f === 'all') {
+      const screen = list.filter(r => r.type === 'movie' || r.type === 'tv'), books = list.filter(r => r.type === 'book'), games = list.filter(r => r.type === 'game');
+      const grp = (lab, arr, key) => { const n = key ? 5 : arr.length; return arr.length ? `<h2>${lab} <small>${arr.length}</small></h2>` + arr.slice(0, n).map(it => rowHtml(it)).join('') + (arr.length > n ? `<button class="more" data-seemore="${key}">See all ${arr.length} ${lab.toLowerCase()}</button>` : '') : ''; };
+      const html = grp('Films & TV', screen, '') + grp('Audiobooks', books, 'book') + grp('Games', games, 'game') + (games.length ? rawgNote : '');
+      res.innerHTML = html || `<div class="empty"><b>Nothing found</b>Try a different spelling or fewer words.</div>`;
+      if (!games.length && keyErr) res.insertAdjacentHTML('beforeend', badGames);
+      return;
+    }
+    if (f === 'game' && !getRawgKey()) { res.innerHTML = noGames; return; }
+    if (f === 'game' && keyErr) { res.innerHTML = badGames; return; }
+    const sub = list.filter(r => r.type === f);
+    res.innerHTML = sub.length ? sub.map(it => rowHtml(it)).join('') + (f === 'game' ? rawgNote : '') : `<div class="empty"><b>Nothing found</b>Try a different spelling or fewer words.</div>`;
   };
   const run = async () => {
     const term = q.value.trim();
@@ -216,39 +341,43 @@ async function vSearch() {
     const my = ++seq;
     res.innerHTML = spinner;
     try {
-      const [a, b] = await Promise.all([tmdb('/search/multi', { query: term, include_adult: 'false', region: REGION }),
-        tmdb('/search/multi', { query: term, include_adult: 'false', region: REGION, page: 2 }).catch(() => ({ results: [] }))]);
+      const r = await searchAll(term);
       if (my !== seq) return;
-      searchState.results = [...a.results, ...(a.total_pages > 1 ? b.results : [])].filter(r => r.media_type === 'movie' || r.media_type === 'tv').map(fromResult);
+      searchState.results = r;
       draw();
     } catch (e) { if (my === seq) { if (e.message === 'KEY') showErr(e); else res.innerHTML = `<div class="empty"><b>Search failed</b>Check your connection.</div>`; } }
   };
-  q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 350); });
+  q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 400); });
   document.getElementById('sf').addEventListener('submit', e => { e.preventDefault(); clearTimeout(timer); q.blur(); run(); });
-  document.getElementById('seg').addEventListener('click', e => {
-    const b = e.target.closest('button'); if (!b) return;
-    searchState.filter = b.dataset.f;
-    document.querySelectorAll('#seg button').forEach(x => x.classList.toggle('on', x === b));
-    draw();
-  });
+  const pick = f => { searchState.filter = f; document.querySelectorAll('#seg button').forEach(x => x.classList.toggle('on', x.dataset.f === f)); if (searchState.q) draw(); else popular(res); };
+  document.getElementById('seg').addEventListener('click', e => { const b = e.target.closest('button'); if (b) pick(b.dataset.f); });
+  res.addEventListener('click', e => { const m = e.target.closest('[data-seemore]'); if (m) { pick(m.dataset.seemore); window.scrollTo(0, 0); } });
   if (searchState.q && searchState.results) draw(); else if (searchState.q) run(); else popular(res);
 }
 async function popular(res) {
   res.innerHTML = spinner;
+  const f = searchState.filter;
   try {
-    const t = await tmdb('/trending/all/week');
-    res.innerHTML = `<h2>Trending this week</h2>` + t.results.filter(r => r.media_type === 'movie' || r.media_type === 'tv').map(r => rowHtml(fromResult(r))).join('');
-  } catch (e) { e.message === 'KEY' ? showErr(e) : (res.innerHTML = ''); }
+    if (f === 'book') {
+      res.innerHTML = `<div class="empty"><b>Search audiobooks</b>Type a title or an author above. On an audiobook's page you can follow its author to see their new and upcoming audiobooks in Upcoming.</div>`;
+    } else if (f === 'game') {
+      if (!getRawgKey()) { res.innerHTML = `<div class="card"><p><b>Games need one more free key</b></p><p class="small">Game dates come from RAWG, a free games database. Add your RAWG key in Settings.</p><a class="btn" href="#/settings">Open Settings</a></div>`; return; }
+      const g = await upcomingGames();
+      res.innerHTML = `<h2>Coming soon to PC and Xbox</h2>` + g.map(it => rowHtml(it, `<div class="d when">${esc(it.date ? fmt(it.date) : 'Date to be announced')}</div>`)).join('') + rawgNote;
+    } else {
+      const t = await tmdb('/trending/all/week');
+      res.innerHTML = `<h2>Trending this week</h2>` + t.results.filter(r => (r.media_type === 'movie' || r.media_type === 'tv') && (f === 'all' || r.media_type === f)).map(r => rowHtml(fromResult(r))).join('');
+    }
+  } catch (e) { e.message === 'KEY' ? showErr(e) : (res.innerHTML = '<p class="msg">Couldn’t load suggestions. Type above to search.</p>'); }
 }
 
 async function vSaved() {
   if (needKey()) return;
   setTitle('Favourites', 'saved');
   const f = favs();
-  if (!f.length) { view.innerHTML = `<div class="empty"><b>No favourites yet</b>Search for a film or show and tap the heart to save it here.<br><br><a class="btn pri" href="#/search">Search now</a></div>`; return; }
-  const films = f.filter(x => x.type === 'movie'), shows = f.filter(x => x.type === 'tv');
-  view.innerHTML = (shows.length ? `<h2>TV shows <small>${shows.length}</small></h2>` + shows.map(it => rowHtml(it)).join('') : '') +
-    (films.length ? `<h2>Films <small>${films.length}</small></h2>` + films.map(it => rowHtml(it)).join('') : '');
+  if (!f.length) { view.innerHTML = `<div class="empty"><b>No favourites yet</b>Search for a film, show, audiobook or game and tap the heart to save it here.<br><br><a class="btn pri" href="#/search">Search now</a></div>`; return; }
+  const groups = [['tv', 'TV shows'], ['movie', 'Films'], ['book', 'Audiobooks'], ['author', 'Authors you follow'], ['game', 'Games']];
+  view.innerHTML = groups.map(([t, lab]) => { const g = f.filter(x => x.type === t); return g.length ? `<h2>${lab} <small>${g.length}</small></h2>` + g.map(it => rowHtml(it)).join('') : ''; }).join('');
 }
 
 async function vUpcoming() {
@@ -259,29 +388,33 @@ async function vUpcoming() {
   const infos = await Promise.all(f.map(x => favInfo(x).then(v => ({ ...x, ...v, title: v.title || x.title, poster: v.poster || x.poster })).catch(() => ({ ...x, line: 'Couldn’t load', err: true }))));
   const t = today();
   const dated = infos.filter(i => i.d && i.d >= t).sort((a, b) => a.d - b.d);
-  const waiting = infos.filter(i => !dated.includes(i) && (i.kind === 'returning' || i.kind === 'renewed' || i.kind === 'midseason' || (i.type === 'movie' && !i.out && !i.d)))
+  const waiting = infos.filter(i => !dated.includes(i) && (i.kind === 'returning' || i.kind === 'renewed' || i.kind === 'midseason' || (i.type === 'movie' && !i.out && !i.d) || i.kind === 'tba'))
     .sort((a, b) => (a.est || 9e15) - (b.est || 9e15));
   const rest = infos.filter(i => !dated.includes(i) && !waiting.includes(i));
   const when = i => `<div class="d when${daysTo(i.d) === 0 ? ' today' : ''}">${esc(rel(i.d) || fmt(i.d))}${rel(i.d) ? ' · ' + esc(fmt(i.d, { weekday: 'short', day: 'numeric', month: 'short' })) : ''}</div><div class="s">${esc(i.line)}</div>`;
   const todayList = dated.filter(i => daysTo(i.d) === 0);
   let html = '';
   if (todayList.length) html += `<div class="card" style="border-left:4px solid var(--good)"><p><b>Out today:</b> ${todayList.map(i => esc(i.title)).join(', ')}</p></div>`;
-  html += `<h2>Coming up</h2>` + (dated.length ? dated.map(i => rowHtml(i, when(i))).join('') : `<p class="msg" style="padding:10px 24px">${f.length ? 'None of your favourites have a confirmed date yet.' : 'Add favourites and their dates will show here, soonest first.'}</p>`);
+  html += `<h2>Coming up</h2>` + (dated.length ? dated.map(i => rowHtml(i, when(i))).join('') : `<p class="msg" style="padding:10px 24px">${f.length ? 'None of your favourites have a confirmed date yet.' : 'Add favourites (films, shows, audiobooks, authors or games) and their dates will show here, soonest first.'}</p>`);
   if (waiting.length) html += `<h2>Waiting for a date</h2>` + waiting.map(i => rowHtml(i, `<div class="d nodate">${esc(i.line)}</div>${i.est ? `<div class="s">Best guess: ${esc(fmtMY(i.est))}</div>` : ''}`)).join('');
-  if (rest.length) html += `<h2>Out now or finished</h2>` + rest.map(i => rowHtml(i, `<div class="s">${esc(i.line)}</div>`)).join('');
+  if (rest.length) html += `<h2>Out now, finished or no news</h2>` + rest.map(i => rowHtml(i, `<div class="s">${esc(i.line)}</div>`)).join('');
   view.innerHTML = html;
   // UK cinema releases teaser
   try {
     const up = await tmdb('/movie/upcoming', { region: REGION });
     const list = up.results.filter(m => pDate(m.release_date) >= t).sort((a, b) => pDate(a.release_date) - pDate(b.release_date)).slice(0, 15);
-    if (list.length && location.hash.startsWith('#/upcoming')) view.insertAdjacentHTML('beforeend', `<h2>Coming soon to UK cinemas</h2><div class="scr">${list.map(m => posterCard({ type: 'movie', id: m.id, title: m.title, poster: m.poster_path, sub: fmt(pDate(m.release_date), { day: 'numeric', month: 'short' }) })).join('')}</div>`);
+    if (list.length && lastHash.startsWith('#/upcoming')) view.insertAdjacentHTML('beforeend', `<h2>Coming soon to UK cinemas</h2><div class="scr">${list.map(m => posterCard({ type: 'movie', id: m.id, title: m.title, poster: m.poster_path, sub: fmt(pDate(m.release_date), { day: 'numeric', month: 'short' }) })).join('')}</div>`);
+  } catch {}
+  if (getRawgKey()) try {
+    const g = (await upcomingGames()).filter(x => x.date).slice(0, 15);
+    if (g.length && lastHash.startsWith('#/upcoming')) view.insertAdjacentHTML('beforeend', `<h2>Coming soon to PC and Xbox</h2><div class="scr">${g.map(x => posterCard({ ...x, sub: fmt(x.date, { day: 'numeric', month: 'short' }) })).join('')}</div><p class="note">Game data from <a href="https://rawg.io" target="_blank" rel="noopener" style="text-decoration:underline">RAWG</a>.</p>`);
   } catch {}
 }
 const posterCard = it => `<a class="pcard" href="#/${it.type}/${it.id}">${it.poster ? `<img loading="lazy" alt="" src="${img(it.poster, 'w185')}">` : '<div class="ph"></div>'}<b>${esc(it.title)}</b><span>${esc(it.sub || '')}</span></a>`;
 
-function favBtn(item) {
+function favBtn(item, onL = 'Saved', offL = 'Save to favourites') {
   const on = isFav(item.type, item.id);
-  return `<button class="btn fav${on ? ' on' : ''}" data-favbtn='${esc(JSON.stringify(item))}'>${heartSvg}<span>${on ? 'Saved' : 'Save to favourites'}</span></button>`;
+  return `<button class="btn fav${on ? ' on' : ''}" data-on="${esc(onL)}" data-off="${esc(offL)}" data-favbtn='${esc(JSON.stringify(item))}'>${heartSvg}<span>${esc(on ? onL : offL)}</span></button>`;
 }
 function headHtml(o) {
   return `<div class="hero" style="background-image:url('${img(o.backdrop, 'w780')}')"></div>
@@ -423,6 +556,78 @@ async function vPerson(id) {
   wireDetail();
 }
 
+/* ---------- audiobook, author and game pages ---------- */
+async function vBook(id) {
+  if (needKey()) return;
+  setTitle('', null, true);
+  view.innerHTML = spinner;
+  let r; try { r = await getBook(id); } catch (e) { return showErr(e); }
+  setTitle(r.collectionName, null, true);
+  store.set('an.' + r.artistId, r.artistName);
+  const d = pDate(r.releaseDate), fut = d && d > today();
+  const item = { type: 'book', id: r.collectionId, title: r.collectionName, poster: art(r.artworkUrl100, 300), year: year(r.releaseDate) };
+  const author = r.artistId ? { type: 'author', id: r.artistId, title: r.artistName, poster: art(r.artworkUrl100, 300), year: 'Audiobooks' } : null;
+  const key = d ? `<div class="key${fut ? '' : ' grey'}"><div class="lab">${fut ? 'Audiobook out (UK)' : 'Released'}</div><div class="big">${esc(fmt(d))}</div>${fut ? `<div class="sm"><b>${esc(rel(d))}</b> · available to pre-order</div>` : ''}</div>`
+    : `<div class="key grey"><div class="lab">Release date</div><div class="big">Not listed</div></div>`;
+  const audible = 'https://www.audible.co.uk/search?keywords=' + encodeURIComponent(r.collectionName + ' ' + r.artistName);
+  view.innerHTML = `<div class="hero" style="background-image:url('${esc(art(r.artworkUrl100, 600))}');filter:blur(0)"></div>
+    <div class="head"><img alt="" src="${esc(art(r.artworkUrl100, 300))}" style="height:104px"><div><h1>${esc(r.collectionName)}</h1><div class="s">${r.artistId ? `<a href="#/author/${r.artistId}" style="color:var(--acc);font-weight:700">${esc(r.artistName)}</a>` : esc(r.artistName)}</div><div class="s">${['Audiobook', r.primaryGenreName, year(r.releaseDate)].filter(Boolean).map(esc).join(' · ')}</div></div></div>
+    <div class="acts">${favBtn(item)}${fut ? calBtn(r.collectionName + ' audiobook', d, 'Audiobook by ' + r.artistName) : ''}</div>${key}
+    ${author ? `<div class="acts">${favBtn(author, 'Following ' + r.artistName, 'Follow ' + r.artistName)}</div><p class="note">Following an author shows their new and upcoming audiobooks in Upcoming.</p>` : ''}
+    ${r.description ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(plain(r.description))}</p>${plain(r.description).length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
+    <h2>Listen</h2><div class="acts" style="padding-top:0">${r.collectionViewUrl ? `<a class="btn" href="${esc(r.collectionViewUrl)}" target="_blank" rel="noopener">Apple Books</a>` : ''}<a class="btn" href="${esc(audible)}" target="_blank" rel="noopener">Find on Audible UK</a></div>
+    ${r.artistId ? `<div class="pad" style="margin-top:16px"><a class="btn" href="#/author/${r.artistId}">More audiobooks by ${esc(r.artistName)}</a></div>` : ''}
+    <p class="note">Audiobook data from Apple Books (UK store). Dates can differ slightly on Audible.</p>`;
+  wireDetail();
+}
+
+async function vAuthor(id) {
+  if (needKey()) return;
+  setTitle('', null, true);
+  view.innerHTML = spinner;
+  let a; try { a = await authorBooks(id); } catch (e) { return showErr(e); }
+  setTitle(a.name, null, true);
+  const t = today();
+  const up = a.books.filter(b => pDate(b.releaseDate) > t).sort((x, y) => pDate(x.releaseDate) - pDate(y.releaseDate));
+  const past = a.books.filter(b => !up.includes(b));
+  const item = { type: 'author', id: +id, title: a.name, poster: art(a.books[0]?.artworkUrl100, 300), year: 'Audiobooks' };
+  const row = b => rowHtml({ ...bookItem(b), year: fmt(pDate(b.releaseDate), { day: 'numeric', month: 'short', year: 'numeric' }), sub: '' });
+  view.innerHTML = `<div class="person"><div><h1>${esc(a.name)}</h1><div class="s">Audiobook author · ${a.books.length} audiobooks</div></div></div>
+    <div class="acts" style="padding-top:0">${favBtn(item, 'Following', 'Follow author')}</div>
+    <h2>Coming soon</h2>${up.length ? up.map(b => rowHtml({ ...bookItem(b), year: '', sub: '' }, `<div class="d when">${esc(rel(pDate(b.releaseDate)))} · ${esc(fmt(pDate(b.releaseDate)))}</div>`)).join('') : '<p class="pad small">No upcoming audiobooks listed yet.</p>'}
+    ${past.length ? `<h2>Out now <small>${past.length}</small></h2>` + past.map(row).join('') : ''}
+    <p class="note">Audiobook data from Apple Books (UK store).</p>`;
+}
+
+async function vGame(id) {
+  if (needKey()) return;
+  setTitle('', null, true);
+  if (!getRawgKey()) { view.innerHTML = `<div class="empty"><b>Games need a RAWG key</b>Add it in <a href="#/settings" style="color:var(--acc)">Settings</a>.</div>`; return; }
+  view.innerHTML = spinner;
+  let g; try { g = await rawg('/games/' + id); } catch (e) { return e.message === 'RAWGKEY' ? (view.innerHTML = `<div class="empty"><b>Your RAWG key isn't working</b>Check it in <a href="#/settings" style="color:var(--acc)">Settings</a>.</div>`) : showErr(e); }
+  setTitle(g.name, null, true);
+  const [shots, stores] = await Promise.all([rawg('/games/' + id + '/screenshots').catch(() => ({ results: [] })), rawg('/games/' + id + '/stores').catch(() => ({ results: [] }))]);
+  const d = g.tba ? null : pDate(g.released), fut = d && d > today();
+  const item = { type: 'game', id: g.id, title: g.name, poster: rimg(g.background_image, 420), year: g.tba ? 'TBA' : year(g.released) };
+  const mine = myPlats(g), others = platsOf(g).filter(p => !PLAT_NAME[p.slug]).map(p => p.name);
+  const key = d ? `<div class="key${fut ? '' : ' grey'}"><div class="lab">${fut ? 'Release date' : 'Released'}</div><div class="big">${esc(fmt(d))}</div>${fut ? `<div class="sm"><b>${esc(rel(d))}</b></div>` : ''}${mine.length ? `<div class="sm">On ${esc(mine.join(', '))}</div>` : '<div class="sm">Not listed for PC or Xbox</div>'}</div>`
+    : `<div class="key blue"><div class="lab">Release date</div><div class="big">To be announced</div>${mine.length ? `<div class="sm">Coming to ${esc(mine.join(', '))}</div>` : ''}<a class="lnk" href="${newsLink(g.name + ' release date')}" target="_blank" rel="noopener">Latest release news ›</a></div>`;
+  const storeName = Object.fromEntries((g.stores || []).map(s => [s.store.id, s.store.name]));
+  const want = { 1: 1, 2: 1, 11: 1, 5: 1, 7: 1 };
+  const links = (stores.results || []).filter(s => want[s.store_id] && storeName[s.store_id] && /^https?:/.test(s.url));
+  const facts = [['Platforms', [...mine, ...others].join(', ')], ['Developer', (g.developers || []).map(x => x.name).join(', ')], ['Publisher', (g.publishers || []).map(x => x.name).join(', ')],
+    ['Genre', (g.genres || []).map(x => x.name).join(', ')], ['Metacritic', g.metacritic], ['Age rating', g.esrb_rating?.name]].filter(x => x[1]);
+  view.innerHTML = `<div class="hero" style="background-image:url('${esc(rimg(g.background_image, 1280))}')"></div>
+    <div class="head"><div><h1>${esc(g.name)}</h1><div class="s">${['Game', g.tba ? 'TBA' : year(g.released), (g.genres || []).slice(0, 2).map(x => x.name).join(', ')].filter(Boolean).map(esc).join(' · ')}</div></div></div>
+    <div class="acts">${favBtn(item)}${fut ? calBtn(g.name + ' out', d, 'Game release') : ''}</div>${key}
+    ${g.description_raw ? `<h2>Summary</h2><p class="ov clamp desc" id="ov">${esc(g.description_raw)}</p>${g.description_raw.length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}` : ''}
+    <h2>Details</h2><div class="facts">${facts.map(([a, b]) => `<div><span>${a}</span><b>${esc(b)}</b></div>`).join('')}</div>
+    ${shots.results?.length ? `<h2>Screenshots</h2><div class="scr shots">${shots.results.slice(0, 10).map(s => `<div><img loading="lazy" alt="" src="${esc(rimg(s.image, 640))}"></div>`).join('')}</div>` : ''}
+    <h2>Watch and buy</h2><div class="acts" style="padding-top:0"><a class="btn" href="https://www.youtube.com/results?search_query=${encodeURIComponent(g.name + ' trailer')}" target="_blank" rel="noopener">Trailers on YouTube</a>${links.map(s => `<a class="btn" href="${esc(s.url)}" target="_blank" rel="noopener">${esc(storeName[s.store_id])}</a>`).join('')}</div>
+    <p class="note">Game data from <a href="https://rawg.io/games/${esc(g.slug)}" target="_blank" rel="noopener" style="text-decoration:underline">RAWG</a>. Dates are worldwide release dates.</p>`;
+  wireDetail();
+}
+
 function vSettings() {
   setTitle('Settings', null, !!getKey());
   const has = !!getKey();
@@ -435,8 +640,14 @@ function vSettings() {
   </ol></div>
   <form class="form" id="kf"><label for="k">Your TMDB API key</label><input id="k" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your key here" value="${esc(getKey())}">
   <div style="margin-top:14px"><button class="btn pri" type="submit">Save and check</button></div><div id="km"></div></form>
-  ${has ? `<div class="card"><p><b>Your saved data</b></p><p class="small">Favourites and watched episodes are kept on this phone only. ${favs().length} favourites saved.</p><button class="btn" id="cc">Refresh all dates now</button> <span id="ccm" class="small"></span></div>` : ''}
-  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Dates shown are for the UK where known.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
+  ${has ? `<div class="card"><p><b>Games (optional): free RAWG key</b></p><p class="small">Game release dates for PC and Xbox come from RAWG, a free games database. Audiobooks need no key.</p><ol class="steps">
+    <li>Tap <a href="https://rawg.io/signup" target="_blank" rel="noopener">Sign up to RAWG</a> and create a free account.</li>
+    <li>Then tap <a href="https://rawg.io/login/?forward=developer" target="_blank" rel="noopener">RAWG API key page</a>, fill in the short form (put <b>Next Up</b> as the app name and <b>Personal use</b> as the description), and submit.</li>
+    <li>Copy the <b>API key</b> it shows and paste it below.</li></ol>
+    <form id="rf"><input id="rk" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your RAWG key here" value="${esc(getRawgKey())}" style="width:100%;font:inherit;font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--ink)">
+    <div style="margin-top:12px"><button class="btn pri" type="submit">Save games key</button></div><div id="rm"></div></form></div>` : ''}
+  ${has ? `<div class="card"><p><b>Your saved data</b></p><p class="small">Favourites, followed authors and watched episodes are kept on this phone only. ${favs().length} favourites saved.</p><button class="btn" id="cc">Refresh all dates now</button> <span id="ccm" class="small"></span></div>` : ''}
+  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Audiobook data from Apple Books. Game data from RAWG. Dates shown are for the UK where known.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
   document.getElementById('kf').addEventListener('submit', async e => {
     e.preventDefault();
     const v = document.getElementById('k').value.trim().replace(/\s+/g, '');
@@ -447,6 +658,18 @@ function vSettings() {
     km.innerHTML = '<p class="small">Checking…</p>';
     try { await tmdb('/configuration'); km.innerHTML = '<p class="ok">That works. You’re all set.</p>'; setTimeout(() => { location.hash = favs().length ? '#/upcoming' : '#/search'; }, 900); }
     catch (err) { if (old) store.set('key', old); else store.del('key'); mem.clear(); km.innerHTML = `<p class="err">${err.message === 'KEY' ? 'TMDB didn’t accept that key. Check you copied the “API Key” (not the long “Read Access Token”, though that works too if pasted in full).' : 'Couldn’t reach TMDB. Check your internet connection.'}</p>`; }
+  });
+  const rf = document.getElementById('rf');
+  if (rf) rf.addEventListener('submit', async e => {
+    e.preventDefault();
+    const v = document.getElementById('rk').value.trim().replace(/\s+/g, '');
+    const rm = document.getElementById('rm');
+    const old = getRawgKey();
+    if (!v) { store.del('rawg'); rm.innerHTML = '<p class="small">Games key removed.</p>'; return; }
+    store.set('rawg', v); mem.clear();
+    rm.innerHTML = '<p class="small">Checking…</p>';
+    try { await rawg('/games', { page_size: 1 }); rm.innerHTML = '<p class="ok">That works. Games are switched on.</p>'; }
+    catch (err) { if (old) store.set('rawg', old); else store.del('rawg'); mem.clear(); rm.innerHTML = `<p class="err">${err.message === 'RAWGKEY' ? 'RAWG didn’t accept that key. Check you copied all of it.' : 'Couldn’t reach RAWG. Check your internet connection.'}</p>`; }
   });
   const cc = document.getElementById('cc');
   if (cc) cc.addEventListener('click', () => { favs().forEach(f => store.del('c.' + f.type + '.' + f.id)); mem.clear(); document.getElementById('ccm').textContent = 'Done.'; });
@@ -461,7 +684,7 @@ view.addEventListener('click', e => {
   const h = e.target.closest('[data-fav]');
   if (h) { e.stopPropagation(); const it = JSON.parse(h.dataset.fav); const on = toggleFav(it); h.classList.toggle('on', on); h.setAttribute('aria-label', (on ? 'Remove from' : 'Add to') + ' favourites'); return; }
   const fb = e.target.closest('[data-favbtn]');
-  if (fb) { const it = JSON.parse(fb.dataset.favbtn); const on = toggleFav(it); fb.classList.toggle('on', on); fb.querySelector('span').textContent = on ? 'Saved' : 'Save to favourites'; return; }
+  if (fb) { const it = JSON.parse(fb.dataset.favbtn); const on = toggleFav(it); fb.classList.toggle('on', on); fb.querySelector('span').textContent = on ? fb.dataset.on : fb.dataset.off; return; }
   const r = e.target.closest('[data-go]');
   if (r && !e.target.closest('a,button')) location.hash = r.dataset.go;
 });
@@ -481,7 +704,7 @@ function route() {
   const [, a, b] = h.split('/');
   if (stack.length > 1 && stack[stack.length - 2] === h) stack.pop(); else stack.push(h);
   lastHash = h;
-  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
+  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), book: () => vBook(+b), author: () => vAuthor(+b), game: () => vGame(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
   requestAnimationFrame(() => window.scrollTo(0, scrollPos[h] || 0));
 }
 window.addEventListener('hashchange', route);

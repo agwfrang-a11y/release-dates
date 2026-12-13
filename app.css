@@ -139,3 +139,7 @@ h2 small{font-size:14px;color:var(--dim);font-weight:400;margin-left:6px}
 @media (prefers-reduced-motion:reduce){.spin{animation-duration:3s}}
 :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 [hidden]{display:none!important}
+.badge.book{color:#c9a2ff}.badge.game{color:var(--good)}
+.desc{white-space:pre-line}
+.shots img{width:280px;height:158px;border-radius:10px;object-fit:cover;background:var(--card2)}
+.seg{overflow-x:auto;scrollbar-width:none}.seg::-webkit-scrollbar{display:none}.seg button{flex:none}

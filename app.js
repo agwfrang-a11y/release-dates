@@ -176,7 +176,7 @@ function wikidata(query) {
   mem.set(url, p); p.catch(() => mem.delete(url));
   return p;
 }
-async function bookSeries(title, author, artistId) {
+async function wikidataSeries(title, author, artistId) {
   const t = mainTitle(title).replace(/["\\]/g, '');
   if (!t) return null;
   const d = await wikidata(`SELECT ?b ?bLabel ?authorLabel ?series ?seriesLabel ?book ?bookLabel ?ord ?date WHERE {
@@ -222,6 +222,56 @@ async function bookSeries(title, author, artistId) {
   }
   return pick;
 }
+/* Apple Books often names the series in brackets, e.g. "Chilling Reflections (Villains' Code)". */
+const EDITION = /^(unabridged|abridged|original recording|dramati[sz]ed|unabridged selections|narración.*|.*edition)$/i;
+function appleSeries(name) {
+  let t = String(name || '').trim(), series = '', num = '';
+  const drama = /dramati[sz]ed|narración|full[- ]cast/i.test(t);
+  for (let i = 0; i < 3; i++) { const m = t.match(/\s*\(([^()]+)\)\s*$/); if (!m) break; if (EDITION.test(m[1].trim())) { t = t.slice(0, m.index); continue; } if (!series) { series = m[1].trim(); t = t.slice(0, m.index); } break; }
+  t = t.replace(/\s*\[[^\]]*\]\s*/g, ' ').trim();
+  let m = t.match(/^(.*?)\s*:\s*(.+?),?\s+(?:Book|Volume|Vol\.?|Part)\s+(\d+(?:\.\d+)?)$/i);
+  if (m) { t = m[1]; series = series || m[2]; num = m[3]; }
+  else if ((m = t.match(/^(.+?),?\s+(?:Book|Volume)\s+(\d+(?:\.\d+)?)\s*:\s*(.+)$/i))) { series = series || m[1]; num = m[2]; t = m[3]; }
+  else if ((m = t.match(/^(.*?)\s*:\s*(.+?)\s+(\d+(?:\.\d+)?)$/)) && series && norm(m[2]) === norm(series)) { t = m[1]; num = m[3]; }
+  series = series.replace(/\s+spin-?off$/i, '').trim();
+  return { title: t.replace(/\s*:\s*$/, '').trim(), series, key: norm(series), num, drama };
+}
+async function appleBookSeries(title, artistId) {
+  const me = appleSeries(title);
+  if (!me.key || !artistId) return null;
+  const ab = await authorBooks(artistId);
+  const nums = new Map(), books = new Map();
+  for (const r of ab.books) {
+    const x = appleSeries(r.collectionName);
+    if (x.key !== me.key) continue;
+    const k = norm(x.title);
+    if (x.num && !nums.has(k)) nums.set(k, x.num);
+    if (x.drama) continue;
+    const d = pDate(r.releaseDate), cur = books.get(k);
+    if (!cur || (d && cur.adate && d < cur.adate)) books.set(k, { title: x.title, ord: '', id: r.collectionId, img: art(r.artworkUrl100, 200), adate: d, date: '', pub: null });
+  }
+  if (books.size < 2) return null;
+  const list = [...books.values()];
+  for (const b of list) b.ord = nums.get(norm(b.title)) || '';
+  if (list.some(b => b.ord)) { // fill an obvious gap, e.g. book 1 listed without its number
+    list.sort((a, b) => (a.adate || 9e15) - (b.adate || 9e15));
+    const has = n => list.some(b => +b.ord === n);
+    list.forEach((b, i) => {
+      if (b.ord || /vignette|volume|collection|novella|short stor|anthology/i.test(b.title)) return;
+      const nx = list[i + 1]?.ord, pv = list[i - 1]?.ord;
+      if (nx && +nx > 1 && !has(+nx - 1)) b.ord = String(+nx - 1);
+      else if (pv && !has(+pv + 1)) b.ord = String(+pv + 1);
+    });
+  }
+  const allNum = list.every(b => b.ord);
+  list.sort((a, b) => allNum ? parseFloat(a.ord) - parseFloat(b.ord) : (a.adate || 9e15) - (b.adate || 9e15));
+  return { name: me.series, books: list, byDate: !allNum };
+}
+async function bookSeries(title, author, artistId) {
+  const w = await wikidataSeries(title, author, artistId).catch(() => null);
+  if (w) return w;
+  return appleBookSeries(title, artistId).catch(() => null);
+}
 function bookSeriesHtml(s, curTitle) {
   const t = today();
   const short = d => fmt(d, { day: 'numeric', month: 'short', year: 'numeric' });
@@ -236,14 +286,14 @@ function bookSeriesHtml(s, curTitle) {
     const go = cur ? '' : b.id ? ` data-go="#/book/${b.id}"` : ` data-find='${esc(JSON.stringify(b.title))}'`;
     return `<div class="row ser${cur ? ' cur' : ''}"${go}>
       ${b.img ? `<img class="po" loading="lazy" alt="" src="${esc(b.img)}">` : '<div class="po"></div>'}
-      <div class="tx"><div class="num">${b.ord ? 'Book ' + esc(b.ord) : 'Extra'}${cur ? ' · <b>This book</b>' : ''}</div><div class="t">${esc(b.title)}</div>${when}</div></div>`;
+      <div class="tx"><div class="num">${[b.ord ? 'Book ' + esc(b.ord) : s.byDate ? '' : 'Extra', cur ? '<b>This book</b>' : ''].filter(Boolean).join(' · ')}</div><div class="t">${esc(b.title)}</div>${when}</div></div>`;
   });
   const n = s.books.length, show = 12;
   const curIdx = Math.max(0, s.books.findIndex(b => sameTitle(b.title, curTitle)));
   const start = n > show ? Math.max(0, Math.min(curIdx - 2, n - show)) : 0;
   const hidden = n > show;
   return `<h2>${esc(s.name)}${/saga|series|trilogy|cycle|chronicles|sequence|quartet|duology/i.test(s.name) ? '' : ' series'} <small>${n} books</small></h2><div id="serlist">${rows.map((r, i) => hidden && (i < start || i >= start + show) ? r.replace('class="row ser', 'hidden class="row ser') : r).join('')}</div>
-    ${hidden ? `<button class="more" id="serall">Show all ${n} books in order</button>` : ''}<p class="note">Series order from Wikidata; audiobook dates from Apple Books.</p>`;
+    ${hidden ? `<button class="more" id="serall">Show all ${n} books in order</button>` : ''}<p class="note">${s.byDate ? 'Shown in order of release. Series from Apple Books.' : 'Series order from Wikidata; audiobook dates from Apple Books.'}</p>`;
 }
 function wireSeries() {
   const b = document.getElementById('serall');

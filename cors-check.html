@@ -1,5 +1,12 @@
 <!DOCTYPE html><meta charset="utf-8"><title>check</title><pre id="o">running…</pre><script>
 const o=document.getElementById('o');const log=s=>o.textContent+='\n'+s;
-(async()=>{for(const u of ['https://api.audible.co.uk/1.0/catalog/products?keywords=red%20rising&num_results=1&response_groups=series','https://api.audible.com/1.0/catalog/products/B00U1UU4LY?response_groups=relationships']){
-try{const r=await fetch(u);const j=await r.json();log('OK '+r.status+' '+JSON.stringify(j).slice(0,120));}catch(e){log('FAIL '+u+' '+e);}}log('done');})();
+const q=t=>`SELECT ?series ?seriesLabel ?book ?bookLabel ?ord ?date WHERE {
+ ?b rdfs:label "${t}"@en; wdt:P179 ?series. ?series wdt:P31/wdt:P279* wd:Q277759.
+ ?book wdt:P179 ?series. OPTIONAL{?book p:P179 ?st. ?st ps:P179 ?series; pq:P1545 ?ord.} OPTIONAL{?book wdt:P577 ?date.}
+ SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } } LIMIT 80`;
+(async()=>{for(const t of ['Red Rising','Dungeon Crawler Carl','The Way of Kings','Project Hail Mary','Leviathan Wakes','The Eye of the World','Skyward','He Who Fights with Monsters']){
+try{const r=await fetch('https://query.wikidata.org/sparql?format=json&query='+encodeURIComponent(q(t)));const j=await r.json();const b=j.results.bindings;
+log(t+': '+b.length+' '+[...new Set(b.map(x=>x.seriesLabel.value))].join('/')+' :: '+b.map(x=>(x.ord?.value||'?')+'.'+x.bookLabel.value+'('+(x.date?.value||'').slice(0,4)+')').join(', ').slice(0,300));}catch(e){log('FAIL '+t+' '+e);}}
+for(const u of ['https://openlibrary.org/search.json?q=red+rising&limit=1&fields=title,series_key','https://api.audnex.us/books/B00I2W0H9W']){try{const r=await fetch(u);log('OK '+u+' '+(await r.text()).slice(0,200));}catch(e){log('FAIL '+u+' '+e)}}
+log('done');})();
 </script>

@@ -1,0 +1,14 @@
+{
+  "name": "Next Up",
+  "short_name": "Next Up",
+  "description": "Release dates, next episodes and renewal news for the films and shows you follow.",
+  "start_url": "./#/upcoming",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#16181d",
+  "theme_color": "#16181d",
+  "icons": [
+    {"src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+  ]
+}

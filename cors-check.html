@@ -1,9 +1,137 @@
-<!DOCTYPE html><meta charset="utf-8"><pre id="o">running…</pre><script>
+<!DOCTYPE html><meta charset="utf-8"><pre id="o" style="white-space:pre-wrap">running…</pre><script>
+const REGION='GB';const store={get:(k,d)=>d};const pDate = s => { if (!s) return null; const [y, m, d] = s.slice(0, 10).split('-').map(Number); return y ? new Date(y, (m || 1) - 1, d || 1) : null; };
+const mem = new Map();
+function jsonp(url) {
+  if (mem.has(url)) return mem.get(url);
+  const p = new Promise((res, rej) => {
+    const cb = 'nu_cb_' + Math.random().toString(36).slice(2);
+    const s = document.createElement('script');
+    const done = () => { delete window[cb]; s.remove(); clearTimeout(t); };
+    const t = setTimeout(() => { done(); rej(new Error('timeout')); }, 15000);
+    window[cb] = d => { done(); res(d); };
+    s.onerror = () => { done(); rej(new Error('net')); };
+    s.src = url + (url.includes('?') ? '&' : '?') + 'callback=' + cb;
+    document.head.appendChild(s);
+  });
+  mem.set(url, p); p.catch(() => mem.delete(url));
+  return p;
+}
+const itunes = (path, params, cc = REGION) => jsonp('https://itunes.apple.com/' + path + '?' + new URLSearchParams({ country: cc.toLowerCase(), ...params }));
+const art = (u, n) => u ? u.replace(/\/\d+x\d+(bb)?\.(jpg|png|webp)$/i, `/${n}x${n}bb.jpg`) : '';
+async function authorBooks(id) {
+  let d = await itunes('lookup', { id, entity: 'audiobook', limit: 200 }).catch(() => ({ results: [] }));
+  let artist = (d.results || []).find(r => r.wrapperType === 'artist');
+  let books = (d.results || []).filter(r => r.collectionId && r.wrapperType !== 'artist');
+  const name = artist?.artistName || store.get('an.' + id, '');
+  if (books.length < 2 && name) {
+    const s = await itunes('search', { term: name, media: 'audiobook', entity: 'audiobook', attribute: 'authorTerm', limit: 200 }).catch(() => ({ results: [] }));
+    const more = (s.results || []).filter(r => r.collectionId && (r.artistId === +id || r.artistName === name));
+    const seen = new Set(books.map(b => b.collectionId));
+    books = books.concat(more.filter(b => !seen.has(b.collectionId)));
+  }
+  books.sort((a, b) => (pDate(b.releaseDate) || 0) - (pDate(a.releaseDate) || 0));
+  return { name: name || books[0]?.artistName || 'Author', books };
+}
+const norm = s => String(s || '').toLowerCase().replace(/\(.*?\)|\[.*?\]/g, ' ').replace(/&/g, ' and ').replace(/[’']/g, '').replace(/^(the|a|an) /, '').replace(/[^a-z0-9]+/g, ' ').replace(/^(the|a|an) /, '').trim();
+const mainTitle = s => String(s || '').replace(/\s*[\(\[].*?[\)\]]/g, '').split(/:| - /)[0].trim();
+const sameTitle = (a, b) => { const x = norm(mainTitle(a)), y = norm(mainTitle(b)); return !!x && x === y; };
+const sameAuthor = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && (x.includes(y) || y.includes(x) || x.split(' ').pop() === y.split(' ').pop()); };
+/* Book series come from Wikidata (free, works from a phone browser). */
+function wikidata(query) {
+  const url = 'https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(query);
+  if (mem.has(url)) return mem.get(url);
+  const p = fetch(url, { headers: { accept: 'application/sparql-results+json' } }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  mem.set(url, p); p.catch(() => mem.delete(url));
+  return p;
+}
+async function wikidataSeries(title, author, artistId) {
+  const t = mainTitle(title).replace(/["\\]/g, '');
+  if (!t) return null;
+  const d = await wikidata(`SELECT ?b ?bLabel ?authorLabel ?series ?seriesLabel ?book ?bookLabel ?ord ?date WHERE {
+    SERVICE wikibase:mwapi { bd:serviceParam wikibase:endpoint "www.wikidata.org"; wikibase:api "EntitySearch"; mwapi:search "${t}"; mwapi:language "en". ?b wikibase:apiOutputItem mwapi:item. }
+    ?b wdt:P50 ?author; wdt:P179 ?series.
+    ?book wdt:P179 ?series.
+    OPTIONAL { ?book p:P179 ?st. ?st ps:P179 ?series; pq:P1545 ?ord. }
+    OPTIONAL { ?book wdt:P577 ?date. }
+    SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  } LIMIT 400`);
+  const rows = (d.results?.bindings || []).filter(r => sameTitle(r.bLabel?.value, title) && (!author || sameAuthor(r.authorLabel?.value, author)));
+  if (!rows.length) return null;
+  const isNum = o => /^\d+(\.\d+)?$/.test(o);
+  // A book can sit in more than one series (e.g. a trilogy inside a saga): use the longest.
+  const bySeries = new Map();
+  for (const r of rows) {
+    const k = r.series.value;
+    if (!bySeries.has(k)) bySeries.set(k, { name: r.seriesLabel.value, items: new Map() });
+    const it = bySeries.get(k).items;
+    const id = r.book.value, ord = r.ord?.value || '', date = r.date?.value || '';
+    const cur = it.get(id);
+    if (!cur) it.set(id, { title: r.bookLabel.value, ord, date });
+    else { if (!cur.ord && ord) cur.ord = ord; if (date && (!cur.date || date < cur.date)) cur.date = date; }
+  }
+  const pick = [...bySeries.values()].map(sr => {
+    let items = [...sr.items.values()].filter(x => !/^Q\d+$/.test(x.title) && !(norm(x.title) === norm(sr.name) && !isNum(x.ord)));
+    const numbered = items.filter(x => isNum(x.ord));
+    // One entry per book number; anything without a number (novellas, extras) goes at the end by date.
+    const seen = new Map();
+    for (const x of numbered.sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1)) if (!seen.has(x.ord)) seen.set(x.ord, x);
+    const main = [...seen.values()].sort((a, b) => parseFloat(a.ord) - parseFloat(b.ord));
+    const extra = items.filter(x => !isNum(x.ord) && !main.some(m => norm(m.title) === norm(x.title))).sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1);
+    return { name: sr.name.replace(/ series$/i, ''), books: main.length >= 2 ? [...main, ...extra.map(x => ({ ...x, ord: '' }))] : items.sort((a, b) => (a.date || '9') < (b.date || '9') ? -1 : 1).map(x => ({ ...x, ord: '' })), n: main.length };
+  }).filter(x => x.books.length >= 2).sort((a, b) => b.n - a.n || b.books.length - a.books.length)[0];
+  if (!pick) return null;
+  // Match each book to its audiobook from the author's Apple Books list for covers, dates and links.
+  const ab = artistId ? await authorBooks(artistId).catch(() => ({ books: [] })) : { books: [] };
+  for (const b of pick.books) {
+    const m = ab.books.filter(x => sameTitle(x.collectionName, b.title) && !/box set|books \d|omnibus|collection/i.test(x.collectionName))
+      .sort((x, y) => (pDate(x.releaseDate) || 0) - (pDate(y.releaseDate) || 0))[0];
+    b.pub = b.date ? pDate(b.date) : null;
+    if (m) { b.id = m.collectionId; b.img = art(m.artworkUrl100, 200); b.adate = pDate(m.releaseDate); }
+  }
+  return pick;
+}
+/* Apple Books often names the series in brackets, e.g. "Chilling Reflections (Villains' Code)". */
+const EDITION = /^(unabridged|abridged|original recording|dramati[sz]ed|unabridged selections|narración.*|.*edition)$/i;
+function appleSeries(name) {
+  let t = String(name || '').trim(), series = '', num = '';
+  const drama = /dramati[sz]ed|narración|full[- ]cast/i.test(t);
+  for (let i = 0; i < 3; i++) { const m = t.match(/\s*\(([^()]+)\)\s*$/); if (!m) break; if (EDITION.test(m[1].trim())) { t = t.slice(0, m.index); continue; } if (!series) { series = m[1].trim(); t = t.slice(0, m.index); } break; }
+  t = t.replace(/\s*\[[^\]]*\]\s*/g, ' ').trim();
+  let m = t.match(/^(.*?)\s*:\s*(.+?),?\s+(?:Book|Volume|Vol\.?|Part)\s+(\d+(?:\.\d+)?)$/i);
+  if (m) { t = m[1]; series = series || m[2]; num = m[3]; }
+  else if ((m = t.match(/^(.+?),?\s+(?:Book|Volume)\s+(\d+(?:\.\d+)?)\s*:\s*(.+)$/i))) { series = series || m[1]; num = m[2]; t = m[3]; }
+  else if ((m = t.match(/^(.*?)\s*:\s*(.+?)\s+(\d+(?:\.\d+)?)$/)) && series && norm(m[2]) === norm(series)) { t = m[1]; num = m[3]; }
+  series = series.replace(/\s+spin-?off$/i, '').trim();
+  return { title: t.replace(/\s*:\s*$/, '').trim(), series, key: norm(series), num, drama };
+}
+async function appleBookSeries(title, artistId) {
+  const me = appleSeries(title);
+  if (!me.key || !artistId) return null;
+  const ab = await authorBooks(artistId);
+  const nums = new Map(), books = new Map();
+  for (const r of ab.books) {
+    const x = appleSeries(r.collectionName);
+    if (x.key !== me.key) continue;
+    const k = norm(x.title);
+    if (x.num && !nums.has(k)) nums.set(k, x.num);
+    if (x.drama) continue;
+    const d = pDate(r.releaseDate), cur = books.get(k);
+    if (!cur || (d && cur.adate && d < cur.adate)) books.set(k, { title: x.title, ord: '', id: r.collectionId, img: art(r.artworkUrl100, 200), adate: d, date: '', pub: null });
+  }
+  if (books.size < 2) return null;
+  const list = [...books.values()];
+  for (const b of list) b.ord = nums.get(norm(b.title)) || '';
+  const allNum = list.every(b => b.ord);
+  list.sort((a, b) => allNum ? parseFloat(a.ord) - parseFloat(b.ord) : (a.adate || 9e15) - (b.adate || 9e15));
+  return { name: me.series, books: list, byDate: !allNum };
+}
+async function bookSeries(title, author, artistId) {
+  const w = await wikidataSeries(title, author, artistId).catch(() => null);
+  if (w) return w;
+  return appleBookSeries(title, artistId).catch(() => null);
+}
+
 const o=document.getElementById('o');const log=x=>o.textContent+='\n'+x;
-function jsonp(url){return new Promise((res,rej)=>{const cb='cb'+Math.random().toString(36).slice(2);const s=document.createElement('script');window[cb]=d=>{res(d);s.remove()};s.onerror=rej;s.src=url+'&callback='+cb;document.head.appendChild(s);});}
-(async()=>{
-for (const cc of ['gb','us']) { const d=await jsonp('https://itunes.apple.com/search?term=drew+hayes&media=audiobook&entity=audiobook&attribute=authorTerm&limit=200&country='+cc);
- log(cc+' '+d.results.length+': '+d.results.map(r=>r.collectionName+' ['+r.artistName+'|'+r.artistId+'|'+r.releaseDate.slice(0,10)+']').join(' ;; ')); }
-for (const t of ['fred the vampire accountant','chilling reflections drew hayes']) { try { const r=await fetch('https://openlibrary.org/search.json?q='+encodeURIComponent(t)+'&limit=3&fields=key,title,author_name,series_key,series_name,series_position'); log('OL '+t+': '+(await r.text()).slice(0,600)); } catch(e){log('OL fail '+e)} }
-log('done');})();
+(async()=>{for(const [t,au,id] of [['Chilling Reflections (Villains\' Code)','Drew Hayes',727818045],['The Utterly Uninteresting and Unadventurous Tales of Fred, the Vampire Accountant (Fred, the Vampire Accountant)','Drew Hayes',727818045],['Undeading Bells [Dramatized Adaptation] : Fred, the Vampire Accountant 6 (Fred, the Vampire Accountant)','Drew Hayes',727818045],['NPCs (Spells, Swords, & Stealth)','Drew Hayes',727818045],['Red Rising (Unabridged)','Pierce Brown',null]]){
+ try{const x=await bookSeries(t,au,id);log(t+' => '+(x?x.name+(x.byDate?' [by date]':'')+': '+x.books.map(b=>(b.ord||'-')+'.'+b.title+(b.id?'[ab '+(b.adate?.getFullYear())+']':'')).join(', '):'none'));}catch(e){log('ERR '+t+' '+e);}}log('done');})();
 </script>

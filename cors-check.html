@@ -1,0 +1,9 @@
+<!DOCTYPE html><meta charset="utf-8"><pre id="o">running…</pre><script>
+const o=document.getElementById('o');const log=x=>o.textContent+='\n'+x;
+function jsonp(url){return new Promise((res,rej)=>{const cb='cb'+Math.random().toString(36).slice(2);const s=document.createElement('script');window[cb]=d=>{res(d);s.remove()};s.onerror=rej;s.src=url+'&callback='+cb;document.head.appendChild(s);});}
+(async()=>{
+for (const cc of ['gb','us']) { const d=await jsonp('https://itunes.apple.com/search?term=drew+hayes&media=audiobook&entity=audiobook&attribute=authorTerm&limit=200&country='+cc);
+ log(cc+' '+d.results.length+': '+d.results.map(r=>r.collectionName+' ['+r.artistName+'|'+r.artistId+'|'+r.releaseDate.slice(0,10)+']').join(' ;; ')); }
+for (const t of ['fred the vampire accountant','chilling reflections drew hayes']) { try { const r=await fetch('https://openlibrary.org/search.json?q='+encodeURIComponent(t)+'&limit=3&fields=key,title,author_name,series_key,series_name,series_position'); log('OL '+t+': '+(await r.text()).slice(0,600)); } catch(e){log('OL fail '+e)} }
+log('done');})();
+</script>

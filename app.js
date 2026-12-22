@@ -133,6 +133,105 @@ function plain(html) {
   return (new DOMParser().parseFromString(h, 'text/html').body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/* ---------- Podcasts: Apple Podcasts (iTunes Search API) plus the show's own RSS feed ---------- */
+const localDay = v => { const d = v ? new Date(v) : null; return d && !isNaN(d) ? new Date(d.getFullYear(), d.getMonth(), d.getDate()) : null; };
+const dayGap = (a, b) => Math.round((b - a) / 864e5);
+const plusDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const median = a => { const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+const podItem = r => ({ type: 'podcast', id: r.collectionId, title: r.collectionName, poster: art(r.artworkUrl100, 300), year: r.primaryGenreName || 'Podcast', sub: r.artistName });
+async function searchPodcasts(term) {
+  const d = await itunes('search', { term, media: 'podcast', entity: 'podcast', limit: 40 });
+  return (d.results || []).filter(r => r.collectionId).map(podItem);
+}
+async function getPodcast(id) {
+  const d = await itunes('lookup', { id, media: 'podcast', entity: 'podcastEpisode', limit: 200 });
+  const all = d.results || [];
+  const show = all.find(r => r.kind === 'podcast' || r.wrapperType === 'track');
+  if (!show) throw new Error('HTTP 404');
+  const eps = all.filter(r => r.wrapperType === 'podcastEpisode' || r.kind === 'podcast-episode')
+    .map(r => ({ title: r.trackName, d: localDay(r.releaseDate), mins: Math.round((r.trackTimeMillis || 0) / 6e4), text: r.description || r.shortDescription || '', url: r.trackViewUrl }))
+    .filter(e => e.d).sort((a, b) => b.d - a.d);
+  return { show, eps };
+}
+/* The feed has the synopsis and season numbers Apple's API leaves out. Some hosts block browsers from reading it, so null is normal. */
+async function podFeed(url) {
+  if (!url) return null;
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const res = await fetch(url.replace(/^http:/, 'https:'), { signal: ctl.signal });
+    if (!res.ok) return null;
+    const ch = new DOMParser().parseFromString(await res.text(), 'text/xml').querySelector('channel');
+    if (!ch) return null;
+    const kid = (el, name) => { const c = [...el.children].find(x => x.nodeName.toLowerCase() === name); return c ? c.textContent.trim() : ''; };
+    const eps = [...ch.children].filter(x => x.nodeName === 'item').map(i => ({ title: kid(i, 'title'), d: localDay(kid(i, 'pubdate')), season: parseInt(kid(i, 'itunes:season'), 10) || 0, kind: kid(i, 'itunes:episodetype').toLowerCase() }))
+      .filter(e => e.d).sort((a, b) => b.d - a.d);
+    return { about: plain(kid(ch, 'description') || kid(ch, 'itunes:summary')), complete: /^yes$/i.test(kid(ch, 'itunes:complete')), eps };
+  } catch { return null; } finally { clearTimeout(t); }
+}
+/* Number of seasons: from the feed, else from titles such as "S2 E4" when most episodes are named that way. */
+function podSeasons(eps, feed) {
+  const count = list => { const u = new Set(list.filter(n => n > 0)); const max = Math.max(0, ...u); return max < 100 ? max : u.size; };
+  if (feed) { const n = count(feed.eps.map(e => e.season)); if (n) return n; }
+  const nums = eps.map(e => { const m = String(e.title).match(/\bS(\d{1,2})\s*[:,.\-]?\s*E(?:p|pisode)?\.?\s*\d+/i) || String(e.title).match(/\b(?:season|series)\s+(\d{1,2})\b/i); return m ? +m[1] : 0; });
+  return nums.filter(Boolean).length >= Math.max(2, eps.length / 2) ? count(nums) : 0;
+}
+const WD = ['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays'];
+const listAnd = a => a.length > 1 ? a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1] : a[0] || '';
+/* Podcasts rarely publish future dates, so work out the usual pattern from recent releases. */
+function podPattern(eps) {
+  const t = today();
+  const main = eps.filter(e => e.d <= t && !/\b(trailer|bonus|teaser)\b/i.test(e.title));
+  const days = [...new Set(main.map(e => +e.d))].sort((a, b) => b - a).slice(0, 60).map(n => new Date(n));
+  if (days.length < 4) return { kind: 'unknown' };
+  const last = days[0], since = dayGap(last, t);
+  const gaps = days.slice(0, 11).slice(0, -1).map((d, i) => dayGap(days[i + 1], d));
+  const med = median(gaps);
+  if (since > Math.max(21, med * 2.5)) return { kind: 'break', last };
+  if (med <= 8) {
+    const span = Math.min(8, Math.floor(dayGap(days[days.length - 1], last) / 7) + 1);
+    const n = Array(7).fill(0);
+    for (const d of days) if (dayGap(d, last) < span * 7) n[d.getDay()]++;
+    const usual = [1, 2, 3, 4, 5, 6, 0].filter(w => n[w] / span >= 0.6);
+    // Some daily shows take older episodes down after a few days, leaving a listing that looks weekly: trust the past week instead.
+    const recent = days.filter(d => dayGap(d, last) < 7).length;
+    if (recent >= 5 && usual.length < recent - 1) { const next = plusDays(last, 1); return { kind: 'est', next: next < t ? t : next, often: 'Most days', last }; }
+    if (!usual.length) return { kind: 'irregular', last };
+    let next = plusDays(last, 1);
+    if (next < t) next = t;
+    while (!usual.includes(next.getDay())) next = plusDays(next, 1);
+    const often = usual.length === 7 ? 'Every day' : usual.length === 5 && !usual.includes(0) && !usual.includes(6) ? 'Every weekday' : usual.length === 1 ? 'Weekly, on ' + WD[usual[0]] : listAnd(usual.map(w => WD[w]));
+    return { kind: 'est', next, often, last };
+  }
+  if (med > 45 || median(gaps.map(g => Math.abs(g - med))) > med * 0.3) return { kind: 'irregular', last };
+  const often = med >= 12 && med <= 16 ? 'Every two weeks' : med >= 26 && med <= 33 ? 'Monthly' : `About every ${Math.round(med)} days`;
+  const next = plusDays(last, Math.round(med));
+  return next < t ? { kind: 'due', often, last } : { kind: 'est', next, often, last };
+}
+/* Rough guess for the next season, from how far apart past seasons started. */
+function podNextSeason(feed) {
+  if (!feed) return null;
+  const start = new Map();
+  for (const e of feed.eps) if (e.season > 0 && e.season < 100 && e.kind !== 'trailer' && e.kind !== 'bonus') if (!start.has(e.season) || e.d < start.get(e.season)) start.set(e.season, e.d);
+  const s = [...start].sort((a, b) => a[0] - b[0]);
+  if (s.length < 2) return null;
+  const g = s.slice(-4), avg = dayGap(g[0][1], g[g.length - 1][1]) / (g.length - 1);
+  if (avg < 30) return null;
+  const guess = plusDays(g[g.length - 1][1], Math.round(avg));
+  return { season: s[s.length - 1][0] + 1, months: Math.round(avg / 30.4), guess, late: guess < today() };
+}
+/* One summary shared by the podcast page and the Upcoming list. */
+function podState(p, feed) {
+  const eps = p.eps.length ? p.eps : feed?.eps || [];
+  const latest = eps.find(e => e.d <= today()) || null;
+  const known = store.get('pod.' + p.show.collectionId, {});
+  const saved = !feed && known.sched ? [{ title: known.sched.title, d: new Date(known.sched.d) }] : [];
+  const sched = [...eps, ...(feed?.eps || []), ...saved].filter(e => e.d > today()).sort((a, b) => a.d - b.d)[0];
+  if (sched) return { kind: 'next', d: sched.d, latest, line: sched.title };
+  if (feed ? feed.complete : known.complete) return { kind: 'ended', latest };
+  const pat = podPattern(eps);
+  return { ...pat, d: pat.next || null, latest };
+}
+
 /* ---------- Games: RAWG (free key) ---------- */
 const getRawgKey = () => store.get('rawg', '');
 const PLAT = '4,1,186'; // PC, Xbox One, Xbox Series X|S
@@ -433,6 +532,11 @@ async function favInfo(f) {
     let line = (fut ? 'Audiobook out' : 'Audiobook') + (r.ukDate ? '' : ' (US)') + ' · ' + r.artistName;
     if (r.ukDate && r.usDate && +r.ukDate !== +r.usDate && r.usDate >= today()) line += ' · US ' + fmt(r.usDate, { day: 'numeric', month: 'short', year: 'numeric' });
     v = { d: fut ? d : null, line, out: !fut, title: r.collectionName, poster: art(r.artworkUrl100, 300) };
+  } else if (f.type === 'podcast') {
+    const p = await getPodcast(f.id), s = podState(p, null);
+    const lt = s.latest ? 'Latest: ' + s.latest.title + ' (' + fmt(s.latest.d, { day: 'numeric', month: 'short' }) + ')' : 'No episodes listed';
+    const line = s.kind === 'next' ? 'Next episode: ' + s.line : s.kind === 'est' ? 'Estimate · ' + s.often : s.kind === 'due' ? 'New episode due any day (estimate)' : s.kind === 'ended' ? 'Finished' : s.kind === 'break' ? 'No recent episodes · next date not announced' : 'No fixed release day';
+    v = { d: s.d, line, line2: lt, guess: s.kind === 'est', kind: s.kind === 'ended' ? 'ended' : 'tba', title: p.show.collectionName, poster: art(p.show.artworkUrl100, 300) };
   } else if (f.type === 'author') {
     const a = await authorBooks(f.id);
     const t = today();
@@ -490,10 +594,10 @@ function calSheet(btn) {
 }
 
 /* ---------- rendering pieces ---------- */
-const BADGE = { tv: ['tv', 'TV'], movie: ['film', 'FILM'], book: ['book', 'AUDIOBOOK'], author: ['book', 'AUTHOR'], game: ['game', 'GAME'] };
+const BADGE = { tv: ['tv', 'TV'], movie: ['film', 'FILM'], book: ['book', 'AUDIOBOOK'], author: ['book', 'AUTHOR'], game: ['game', 'GAME'], podcast: ['pod', 'PODCAST'] };
 function rowHtml(it, extra) {
   const fav = isFav(it.type, it.id);
-  return `<div class="row" data-go="#/${it.type}/${it.id}">
+  return `<div class="row${it.type === 'podcast' ? ' sq' : ''}" data-go="#/${it.type}/${it.id}">
     ${it.poster ? `<img class="po" loading="lazy" alt="" src="${img(it.poster, 'w154')}">` : '<div class="po"></div>'}
     <div class="tx"><div class="t">${esc(it.title)}</div>
       <div class="s"><span class="badge ${BADGE[it.type][0]}">${BADGE[it.type][1]}</span>${esc(it.year || 'Year unknown')}${it.sub ? ' · ' + esc(it.sub) : ''}</div>
@@ -517,7 +621,7 @@ function showErr(e) {
 }
 
 /* ---------- views ---------- */
-const SEGS = { all: 'All', movie: 'Films', tv: 'TV shows', book: 'Audiobooks', game: 'Games' };
+const SEGS = { all: 'All', movie: 'Films', tv: 'TV shows', book: 'Audiobooks', podcast: 'Podcasts', game: 'Games' };
 const rawgNote = '<p class="note">Game data from <a href="https://rawg.io" target="_blank" rel="noopener" style="text-decoration:underline">RAWG</a>.</p>';
 let searchState = { q: '', filter: 'all', results: null };
 async function searchAll(term) {
@@ -526,15 +630,16 @@ async function searchAll(term) {
       tmdb('/search/multi', { query: term, include_adult: 'false', region: REGION, page: 2 }).catch(() => ({ results: [] }))])
       .then(([a, b]) => [...a.results, ...(a.total_pages > 1 ? b.results : [])].filter(r => r.media_type === 'movie' || r.media_type === 'tv').map(fromResult)),
     searchBooks(term).catch(() => []),
+    searchPodcasts(term).catch(() => []),
     getRawgKey() ? searchGames(term).catch(e => { if (e.message === 'RAWGKEY') return [{ type: 'gamekeyerr' }]; return []; }) : Promise.resolve([])
   ];
-  const [screen, books, games] = await Promise.all(tasks);
-  return [...screen, ...books, ...games];
+  const [screen, books, pods, games] = await Promise.all(tasks);
+  return [...screen, ...books, ...pods, ...games];
 }
 async function vSearch() {
   if (needKey()) return;
   setTitle('Search', 'search');
-  view.innerHTML = `<form class="searchbar" id="sf" role="search"><input id="q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" placeholder="Films, TV, audiobooks, games" value="${esc(searchState.q)}"></form>
+  view.innerHTML = `<form class="searchbar" id="sf" role="search"><input id="q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" placeholder="Films, TV, audiobooks, podcasts, games" value="${esc(searchState.q)}"></form>
     <div class="seg" id="seg">${Object.keys(SEGS).map(f => `<button data-f="${f}" class="${searchState.filter === f ? 'on' : ''}">${SEGS[f]}</button>`).join('')}</div>
     <div id="res"></div>`;
   const q = document.getElementById('q');
@@ -549,9 +654,9 @@ async function vSearch() {
     const list = all.filter(r => r.type !== 'gamekeyerr');
     const f = searchState.filter;
     if (f === 'all') {
-      const screen = list.filter(r => r.type === 'movie' || r.type === 'tv'), books = list.filter(r => r.type === 'book'), games = list.filter(r => r.type === 'game');
+      const screen = list.filter(r => r.type === 'movie' || r.type === 'tv'), books = list.filter(r => r.type === 'book'), pods = list.filter(r => r.type === 'podcast'), games = list.filter(r => r.type === 'game');
       const grp = (lab, arr, key) => { const n = key ? 5 : arr.length; return arr.length ? `<h2>${lab} <small>${arr.length}</small></h2>` + arr.slice(0, n).map(it => rowHtml(it)).join('') + (arr.length > n ? `<button class="more" data-seemore="${key}">See all ${arr.length} ${lab.toLowerCase()}</button>` : '') : ''; };
-      const html = grp('Films & TV', screen, '') + grp('Audiobooks', books, 'book') + grp('Games', games, 'game') + (games.length ? rawgNote : '');
+      const html = grp('Films & TV', screen, '') + grp('Audiobooks', books, 'book') + grp('Podcasts', pods, 'podcast') + grp('Games', games, 'game') + (games.length ? rawgNote : '');
       res.innerHTML = html || `<div class="empty"><b>Nothing found</b>Try a different spelling or fewer words.</div>`;
       if (!games.length && keyErr) res.insertAdjacentHTML('beforeend', badGames);
       return;
@@ -587,6 +692,8 @@ async function popular(res) {
   try {
     if (f === 'book') {
       res.innerHTML = `<div class="empty"><b>Search audiobooks</b>Type a title or an author above. On an audiobook's page you can follow its author to see their new and upcoming audiobooks in Upcoming.</div>`;
+    } else if (f === 'podcast') {
+      res.innerHTML = `<div class="empty"><b>Search podcasts</b>Type a podcast's name or its presenter above. Save it to see when its next episode is expected in Upcoming.</div>`;
     } else if (f === 'game') {
       if (!getRawgKey()) { res.innerHTML = `<div class="card"><p><b>Games need one more free key</b></p><p class="small">Game dates come from RAWG, a free games database. Add your RAWG key in Settings.</p><a class="btn" href="#/settings">Open Settings</a></div>`; return; }
       const g = await upcomingGames();
@@ -602,8 +709,8 @@ async function vSaved() {
   if (needKey()) return;
   setTitle('Favourites', 'saved');
   const f = favs();
-  if (!f.length) { view.innerHTML = `<div class="empty"><b>No favourites yet</b>Search for a film, show, audiobook or game and tap the heart to save it here.<br><br><a class="btn pri" href="#/search">Search now</a></div>`; return; }
-  const groups = [['tv', 'TV shows'], ['movie', 'Films'], ['book', 'Audiobooks'], ['author', 'Authors you follow'], ['game', 'Games']];
+  if (!f.length) { view.innerHTML = `<div class="empty"><b>No favourites yet</b>Search for a film, show, audiobook, podcast or game and tap the heart to save it here.<br><br><a class="btn pri" href="#/search">Search now</a></div>`; return; }
+  const groups = [['tv', 'TV shows'], ['movie', 'Films'], ['book', 'Audiobooks'], ['author', 'Authors you follow'], ['podcast', 'Podcasts'], ['game', 'Games']];
   view.innerHTML = groups.map(([t, lab]) => { const g = f.filter(x => x.type === t); return g.length ? `<h2>${lab} <small>${g.length}</small></h2>` + g.map(it => rowHtml(it)).join('') : ''; }).join('');
 }
 
@@ -618,13 +725,13 @@ async function vUpcoming() {
   const waiting = infos.filter(i => !dated.includes(i) && (i.kind === 'returning' || i.kind === 'renewed' || i.kind === 'midseason' || (i.type === 'movie' && !i.out && !i.d) || i.kind === 'tba'))
     .sort((a, b) => (a.est || 9e15) - (b.est || 9e15));
   const rest = infos.filter(i => !dated.includes(i) && !waiting.includes(i));
-  const when = i => `<div class="d when${daysTo(i.d) === 0 ? ' today' : ''}">${esc(rel(i.d) || fmt(i.d))}${rel(i.d) ? ' · ' + esc(fmt(i.d, { weekday: 'short', day: 'numeric', month: 'short' })) : ''}</div><div class="s">${esc(i.line)}</div>`;
-  const todayList = dated.filter(i => daysTo(i.d) === 0);
+  const when = i => `<div class="d when${daysTo(i.d) === 0 ? ' today' : ''}">${i.guess ? 'Expected ' : ''}${esc(i.guess && daysTo(i.d) < 2 ? rel(i.d).toLowerCase() : rel(i.d) || fmt(i.d))}${rel(i.d) ? ' · ' + esc(fmt(i.d, { weekday: 'short', day: 'numeric', month: 'short' })) : ''}</div><div class="s">${esc(i.line)}</div>${i.line2 ? `<div class="s">${esc(i.line2)}</div>` : ''}`;
+  const todayList = dated.filter(i => daysTo(i.d) === 0 && !i.guess);
   let html = '';
   if (todayList.length) html += `<div class="card" style="border-left:4px solid var(--good)"><p><b>Out today:</b> ${todayList.map(i => esc(i.title)).join(', ')}</p></div>`;
-  html += `<h2>Coming up</h2>` + (dated.length ? dated.map(i => rowHtml(i, when(i))).join('') : `<p class="msg" style="padding:10px 24px">${f.length ? 'None of your favourites have a confirmed date yet.' : 'Add favourites (films, shows, audiobooks, authors or games) and their dates will show here, soonest first.'}</p>`);
-  if (waiting.length) html += `<h2>Waiting for a date</h2>` + waiting.map(i => rowHtml(i, `<div class="d nodate">${esc(i.line)}</div>${i.est ? `<div class="s">Best guess: ${esc(fmtMY(i.est))}</div>` : ''}`)).join('');
-  if (rest.length) html += `<h2>Out now, finished or no news</h2>` + rest.map(i => rowHtml(i, `<div class="s">${esc(i.line)}</div>`)).join('');
+  html += `<h2>Coming up</h2>` + (dated.length ? dated.map(i => rowHtml(i, when(i))).join('') : `<p class="msg" style="padding:10px 24px">${f.length ? 'None of your favourites have a confirmed date yet.' : 'Add favourites (films, shows, audiobooks, authors, podcasts or games) and their dates will show here, soonest first.'}</p>`);
+  if (waiting.length) html += `<h2>Waiting for a date</h2>` + waiting.map(i => rowHtml(i, `<div class="d nodate">${esc(i.line)}</div>${i.est ? `<div class="s">Best guess: ${esc(fmtMY(i.est))}</div>` : ''}${i.line2 ? `<div class="s">${esc(i.line2)}</div>` : ''}`)).join('');
+  if (rest.length) html += `<h2>Out now, finished or no news</h2>` + rest.map(i => rowHtml(i, `<div class="s">${esc(i.line)}</div>${i.line2 ? `<div class="s">${esc(i.line2)}</div>` : ''}`)).join('');
   view.innerHTML = html;
   // UK cinema releases teaser
   try {
@@ -834,6 +941,69 @@ async function vAuthor(id) {
     <p class="note">Audiobook data from Apple Books (UK store).</p>`;
 }
 
+/* ---------- podcast page ---------- */
+async function vPodcast(id) {
+  if (needKey()) return;
+  setTitle('', null, true);
+  view.innerHTML = spinner;
+  const h = location.hash;
+  let p; try { p = await getPodcast(id); } catch (e) { return showErr(e); }
+  if (location.hash !== h) return;
+  const r = p.show, name = r.collectionName;
+  setTitle(name, null, true);
+  const short = d => fmt(d, { day: 'numeric', month: 'short', year: 'numeric' });
+  const len = m => m >= 60 ? Math.floor(m / 60) + 'h' + (m % 60 ? ' ' + m % 60 + 'm' : '') : m + 'm';
+  const keyHtml = (s, feed) => {
+    const box = (c, lab, big, sm) => `<div class="key ${c}"><div class="lab">${esc(lab)}</div><div class="big">${esc(big)}</div>${sm}</div>`;
+    const sm = x => `<div class="sm">${x}</div>`;
+    if (s.kind === 'next') return box('', 'Next episode', fmt(s.d), sm(`<b>${esc(rel(s.d))}</b>${rel(s.d) ? ' · ' : ''}${esc(s.line)}`));
+    if (s.kind === 'est') return box('blue', 'Next episode · estimate', fmt(s.d), sm(`<b>${esc(rel(s.d))}</b>`) + sm(`Based on its usual pattern: ${esc(/^(Every|Weekly|Monthly|About|Most)/.test(s.often) ? s.often.charAt(0).toLowerCase() + s.often.slice(1) : s.often)}. The podcast hasn’t announced a date.`));
+    if (s.kind === 'due') return box('blue', 'Next episode · estimate', 'Due any day', sm(`Usual pattern: ${esc(s.often.toLowerCase())}. The podcast hasn’t announced a date.`));
+    if (s.kind === 'ended') return box('grey', 'Status', 'Finished', sm('The makers have marked this podcast as complete.'));
+    if (s.kind === 'break') {
+      const g = podNextSeason(feed);
+      const est = !g ? '' : g.late ? sm(`Past seasons started about <b>${g.months} months</b> apart, so season ${g.season} is running later than usual.`) : sm(`Past seasons started about <b>${g.months} months</b> apart. Best guess for season ${g.season}: <b>${esc(fmtMY(g.guess))}</b>.`);
+      return box('grey', 'Next episode', 'No date announced', sm(`Nothing new since ${esc(short(s.last))}. It may be between seasons or have stopped.`) + est + `<a class="lnk" href="${newsLink(name + ' podcast new season')}" target="_blank" rel="noopener">Latest news ›</a>`);
+    }
+    return box('grey', 'Next episode', 'No date announced', sm(s.kind === 'irregular' ? 'Episodes don’t come out on a regular day, so there’s no reliable estimate.' : 'There aren’t enough episodes yet to estimate the next one.'));
+  };
+  const synHtml = feed => {
+    const about = feed?.about;
+    const text = about || plain(p.eps[0]?.text);
+    if (!text) return '';
+    return `<h2>${about ? 'Summary' : 'About the latest episode'}</h2><p class="ov clamp desc" id="ov">${esc(text)}</p>${text.length > 280 ? '<button class="more" id="ovm">Read more</button>' : ''}`;
+  };
+  const factsHtml = (s, feed, loading) => {
+    const n = podSeasons(p.eps, feed), mins = p.eps.slice(0, 20).map(e => e.mins).filter(Boolean);
+    const facts = [['Seasons', n || (loading ? 'Checking…' : feed ? 'Not split into seasons' : 'Not listed')], ['Episodes', Math.max(r.trackCount || 0, feed?.eps.length || 0)], ['How often', s.often || (s.kind === 'irregular' ? 'No fixed day' : '')],
+      ['Usual length', mins.length ? len(Math.round(median(mins))) : ''], ['Latest episode', s.latest ? short(s.latest.d) : ''], ['Genre', r.primaryGenreName]].filter(x => x[1]);
+    return `<h2>Details</h2><div class="facts">${facts.map(([a, b]) => `<div><span>${a}</span><b>${esc(b)}</b></div>`).join('')}</div>`;
+  };
+  const remind = s => s.d && s.d > today() ? calBtn(name + (s.kind === 'est' ? ': new episode expected' : ': new episode'), s.d, s.kind === 'est' ? 'Estimated from the podcast’s usual release pattern' : s.line) : '';
+  const past = p.eps.filter(e => e.d <= today()), SHOW = 10;
+  const ep = (e, i) => `<div class="ep"${i >= SHOW ? ' hidden' : ''}><div class="tx"><div class="t">${/^https?:/.test(e.url || '') ? `<a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.title)}</a>` : esc(e.title)}</div><div class="s">${esc(fmt(e.d))}${e.mins ? ' · ' + len(e.mins) : ''}</div></div></div>`;
+  const s0 = podState(p, null);
+  view.innerHTML = `<div class="hero" style="background-image:url('${esc(art(r.artworkUrl100, 600))}')"></div>
+    <div class="head"><img alt="" src="${esc(art(r.artworkUrl100, 300))}" style="height:104px"><div><h1>${esc(name)}</h1><div class="s">${esc(r.artistName)}</div><div class="s">${['Podcast', r.primaryGenreName].filter(Boolean).map(esc).join(' · ')}</div></div></div>
+    <div class="acts">${favBtn(podItem(r))}<span id="podrem">${remind(s0)}</span></div>
+    <div id="podkey">${keyHtml(s0, null)}</div><div id="podsyn">${r.feedUrl ? '<h2>Summary</h2><div class="spin sm" role="status" aria-label="Loading summary"></div>' : synHtml(null)}</div><div id="podfacts">${factsHtml(s0, null, !!r.feedUrl)}</div>
+    ${past.length ? `<h2>Latest episodes</h2><div id="podeps">${past.slice(0, 50).map(ep).join('')}</div>${past.length > SHOW ? '<button class="more" id="podall">Show more episodes</button>' : ''}` : ''}
+    <h2>Listen</h2><div class="acts" style="padding-top:0">${r.collectionViewUrl ? `<a class="btn" href="${esc(r.collectionViewUrl)}" target="_blank" rel="noopener">Apple Podcasts</a>` : ''}<a class="btn" href="https://open.spotify.com/search/${encodeURIComponent(name)}/shows" target="_blank" rel="noopener">Spotify</a></div>
+    <p class="note">Podcast data from Apple Podcasts and the podcast’s own feed.</p>`;
+  document.getElementById('podall')?.addEventListener('click', e => { document.querySelectorAll('#podeps [hidden]').forEach(x => x.hidden = false); e.target.remove(); });
+  if (!r.feedUrl) return wireDetail();
+  const feed = await podFeed(r.feedUrl);
+  if (location.hash !== h || !document.getElementById('podkey')) return;
+  const s = podState(p, feed);
+  // Remember what only the feed knows, so the Upcoming list (which doesn't download feeds) agrees with this page.
+  if (feed) { store.set('pod.' + r.collectionId, { complete: feed.complete, sched: s.kind === 'next' ? { d: +s.d, title: s.line } : null }); store.del('c.podcast.' + r.collectionId); }
+  document.getElementById('podkey').innerHTML = keyHtml(s, feed);
+  document.getElementById('podsyn').innerHTML = synHtml(feed);
+  document.getElementById('podfacts').innerHTML = factsHtml(s, feed, false);
+  document.getElementById('podrem').innerHTML = remind(s);
+  wireDetail();
+}
+
 async function vGame(id) {
   if (needKey()) return;
   setTitle('', null, true);
@@ -877,14 +1047,14 @@ function vSettings() {
   </ol></div>
   <form class="form" id="kf"><label for="k">Your TMDB API key</label><input id="k" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your key here" value="${esc(getKey())}">
   <div style="margin-top:14px"><button class="btn pri" type="submit">Save and check</button></div><div id="km"></div></form>
-  ${has ? `<div class="card"><p><b>Games (optional): free RAWG key</b></p><p class="small">Game release dates for PC and Xbox come from RAWG, a free games database. Audiobooks need no key.</p><ol class="steps">
+  ${has ? `<div class="card"><p><b>Games (optional): free RAWG key</b></p><p class="small">Game release dates for PC and Xbox come from RAWG, a free games database. Audiobooks and podcasts need no key.</p><ol class="steps">
     <li>Tap <a href="https://rawg.io/signup" target="_blank" rel="noopener">Sign up to RAWG</a> and create a free account.</li>
     <li>Then tap <a href="https://rawg.io/login/?forward=developer" target="_blank" rel="noopener">RAWG API key page</a>, fill in the short form (put <b>Next Up</b> as the app name and <b>Personal use</b> as the description), and submit.</li>
     <li>Copy the <b>API key</b> it shows and paste it below.</li></ol>
     <form id="rf"><input id="rk" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste your RAWG key here" value="${esc(getRawgKey())}" style="width:100%;font:inherit;font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--ink)">
     <div style="margin-top:12px"><button class="btn pri" type="submit">Save games key</button></div><div id="rm"></div></form></div>` : ''}
   ${has ? `<div class="card"><p><b>Your saved data</b></p><p class="small">Favourites, followed authors and watched episodes are kept on this phone only. ${favs().length} favourites saved.</p><button class="btn" id="cc">Refresh all dates now</button> <span id="ccm" class="small"></span></div>` : ''}
-  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Audiobook data from Apple Books. Book series from Wikidata. Game data from RAWG. Film and audiobook dates show the UK and US where known; TV shows use their home country’s air dates.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
+  <div class="card small"><p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data from JustWatch. Audiobook data from Apple Books. Podcast data from Apple Podcasts. Book series from Wikidata. Game data from RAWG. Film and audiobook dates show the UK and US where known; TV shows use their home country’s air dates.</p><p>Tip: to put Next Up on your home screen, open it in Safari, tap the Share button, then “Add to Home Screen”.</p></div>`;
   document.getElementById('kf').addEventListener('submit', async e => {
     e.preventDefault();
     const v = document.getElementById('k').value.trim().replace(/\s+/g, '');
@@ -945,7 +1115,7 @@ function route() {
   const [, a, b] = h.split('/');
   if (stack.length > 1 && stack[stack.length - 2] === h) stack.pop(); else stack.push(h);
   lastHash = h;
-  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), book: () => vBook(+b), author: () => vAuthor(+b), game: () => vGame(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
+  ({ upcoming: vUpcoming, search: vSearch, saved: vSaved, settings: vSettings, movie: () => vMovie(+b), book: () => vBook(+b), author: () => vAuthor(+b), game: () => vGame(+b), podcast: () => vPodcast(+b), tv: () => vTv(+b), person: () => vPerson(+b) }[a] || vUpcoming)();
   requestAnimationFrame(() => window.scrollTo(0, scrollPos[h] || 0));
 }
 window.addEventListener('hashchange', route);

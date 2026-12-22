@@ -153,3 +153,8 @@ h2 small{font-size:14px;color:var(--dim);font-weight:400;margin-left:6px}
 .pcard.wide{width:200px}
 .pcard.wide img,.pcard.wide .ph{width:200px;height:113px}
 .spin.sm{width:22px;height:22px;margin:14px 16px}
+/* podcasts */
+.badge.pod{color:#ff9ecb}
+.row.sq .po{height:60px}
+#podrem:empty{display:none}
+#podeps .t a{display:block}
